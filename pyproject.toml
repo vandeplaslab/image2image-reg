@@ -96,6 +96,9 @@ repository = "https://github.com/vandeplaslab/image2image-reg"
 i2reg = "image2image_reg.cli:main"
 iwsireg = "image2image_reg.cli:main"
 
+[project.entry-points."imspy.provenance.methods"]
+image2image-reg = "image2image_reg.provenance_methods"
+
 # https://github.com/charliermarsh/ruff
 [tool.ruff]
 line-length = 120
