@@ -10,7 +10,7 @@ source = "vcs"
 name = "image2image-reg"
 description = "Whole slide image registration using elastix."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "BSD 3-Clause License" }
 authors = [
     { email = "lukas.migas@yahoo.com", name = "Lukasz G. Migas" },
@@ -22,7 +22,6 @@ classifiers = [
     "License :: OSI Approved :: BSD License",
     "Natural Language :: English",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -56,7 +55,7 @@ dependencies = [
     "tabulate",
     "loguru",
     "image2image-io>=0.5.0",
-    "networkx==3.4.0; python_version >= '3.10'",  # fixed circular import problem
+    "networkx==3.4.0",  # fixed circular import problem
     "scikit-learn",
     "polars[pandas]",
 ]
@@ -102,7 +101,7 @@ image2image-reg = "image2image_reg.provenance_methods"
 # https://github.com/charliermarsh/ruff
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 src = ["src"]
 fix = true
 unsafe-fixes = true
