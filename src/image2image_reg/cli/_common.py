@@ -355,11 +355,13 @@ def get_preprocessing(
     method: str | None = None,
 ) -> Preprocessing | None:
     """Get a pre-processing object."""
-    from image2image_reg.models import Preprocessing
+    from image2image_reg.enums import ImageType
+    from image2image_reg.models.preprocessing import IMAGE_TYPE_ALIASES, Preprocessing
 
-    if preprocessing in ["dark", "fluorescence"]:
+    image_type = IMAGE_TYPE_ALIASES.get(preprocessing) if preprocessing else None
+    if image_type == ImageType.DARK:
         pre = Preprocessing.fluorescence()
-    elif preprocessing in ["light", "brightfield"]:
+    elif image_type == ImageType.LIGHT:
         pre = Preprocessing.brightfield()
     elif preprocessing == "basic":
         pre = Preprocessing.basic()
@@ -381,9 +383,9 @@ def get_preprocessing(
     if pre is None:
         return None
     if method == "auto":
-        if preprocessing in ["dark", "fluorescence"]:
+        if image_type == ImageType.DARK:
             pre.method = "MaxIntensityProjection"
-        elif preprocessing in ["light", "brightfield"]:
+        elif image_type == ImageType.LIGHT:
             pre.method = "ColorfulStandardizer"
         else:
             pre.method = "I2RegPreprocessor"

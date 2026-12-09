@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, ValidationInfo, field_validator, model_validator
 
 
 class Export(BaseModel):
@@ -17,26 +17,13 @@ class Export(BaseModel):
         """Export as dictionary."""
         return self.model_dump(exclude_none=True, exclude_defaults=True)
 
-    @field_validator("channel_ids", mode="before")
+    @field_validator("channel_ids", "channel_names", "channel_colors", mode="before")
     @classmethod
-    def _validate_channel_ids(cls, v) -> list[int] | None:
+    def _validate_channel_lists(cls, v, info: ValidationInfo) -> list[int] | list[str] | None:
         if v is None:
             return None
-        return [int(x) for x in v]
-
-    @field_validator("channel_names", mode="before")
-    @classmethod
-    def _validate_channel_names(cls, v) -> list[str] | None:
-        if v is None:
-            return None
-        return [str(x) for x in v]
-
-    @field_validator("channel_colors", mode="before")
-    @classmethod
-    def _validate_channel_colors(cls, v) -> list[str] | None:
-        if v is None:
-            return None
-        return [str(x) for x in v]
+        cast = int if info.field_name == "channel_ids" else str
+        return [cast(x) for x in v]
 
     @model_validator(mode="after")
     def _validate_lengths(self) -> Export:
