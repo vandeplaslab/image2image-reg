@@ -39,9 +39,13 @@ def transform_points(
     as_px: bool = True,
     source_pixel_size: float = 1,
     silent: bool = False,
-    copy: bool = False,
+    copy: bool = True,
 ) -> np.ndarray:
-    """Transform points."""
+    """Transform points.
+
+    By default, `points` is copied so the caller's array is never modified. Pass `copy=False` to allow transforming
+    a float64 array in place.
+    """
     inv_target_pixel_size = 1 / target_pixel_size
 
     # convert from px to um by multiplying by the pixel size

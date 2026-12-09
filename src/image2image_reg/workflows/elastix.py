@@ -571,13 +571,14 @@ class ElastixReg(Workflow):
         self,
         source: str,
         target: str,
-        transform: str | ty.Iterable[str],
+        transform: str | Path | ty.Iterable[str | Path],
         through: str | None = None,
         preprocessing: dict | None = None,
     ) -> None:
         """Add a registration path between modalities.
 
-        You can define registration from source to target or from source through 'through' to target.
+        You can define registration from source to target or from source through 'through' to target. Each
+        transform is either a `Registration` preset name or a path to an existing elastix parameter file.
         """
         if source not in self.modalities:
             raise ValueError(f"Source modality '{source}' does not exist.")
@@ -598,10 +599,22 @@ class ElastixReg(Workflow):
             if "source" not in preprocessing:
                 raise ValueError("Preprocessing must contain source key.")
         # make sure  that registration methods are valid
-        if isinstance(transform, str):
+        if isinstance(transform, (str, Path)):
             transform = [transform]
+        validated = []
         for transform_ in transform:
-            Registration.from_name(transform_)
+            try:
+                Registration.from_name(transform_)
+            except (ValueError, TypeError):
+                # custom elastix parameter files are stored as absolute paths so that the project config reloads
+                if not (isinstance(transform_, (str, Path)) and Path(transform_).is_file()):
+                    raise ValueError(
+                        f"Unrecognized registration method ({transform_}), please specify one of"
+                        f" {[i.name for i in Registration]} or a path to an elastix parameter file.",
+                    ) from None
+                transform_ = str(Path(transform_).absolute())
+            validated.append(transform_)
+        transform = validated
 
         # check whether the (source, target) pair already exists
         if self.has_registration_path(source, target, through):

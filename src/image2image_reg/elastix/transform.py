@@ -31,13 +31,6 @@ if ty.TYPE_CHECKING:
     from image2image_reg.wrapper import ImageWrapper
 
 
-def _normalize_group_name(group: ty.Any) -> ty.Any:
-    """Normalize a Polars group key to a scalar for single-column grouping."""
-    if isinstance(group, tuple) and len(group) == 1:
-        return group[0]
-    return group
-
-
 def transform_points(
     seq: TransformSequence,
     x: np.ndarray,
@@ -128,6 +121,10 @@ def transform_points_as_image(
         image_of_index_transformed,
         index_of_coords,
     )
+    if transformed_x.size == 0:
+        # nothing was transformed - start from NaN so that the retries below can fill in individual points
+        transformed_x = np.full(len(x), np.nan)
+        transformed_y = np.full(len(x), np.nan)
 
     # indices = indices[failed_indices]
     n_failed = failed_mask.sum()
@@ -156,8 +153,9 @@ def transform_points_as_image(
                 index_of_coords,
             )
             if transformed_x_.size == 0:
+                # give up on this subset - its points keep their current values and are not retried
                 logger.error(f"Failed to transform {len(failed_subset):,} points - but are no improvements...")
-                n_failed = 0
+                continue
 
             failed_mask_[failed_subset[failed_mask_in_subset]] = True
             transformed_x[failed_subset] = transformed_x_
@@ -445,8 +443,19 @@ def transform_attached_point(
     return Path(output_path)
 
 
-def remove_invalid_points(df: pl.DataFrame, group_by: str) -> pl.DataFrame:
-    """Remove invalid points (e.g. have fewer than 2 points)."""
+def remove_invalid_points(df: pl.DataFrame, group_by: str, type_key: str | None = None) -> pl.DataFrame:
+    """Remove groups that have too few points to form a shape (2 or fewer).
+
+    Parameters
+    ----------
+    df : pl.DataFrame
+        Dataframe with points.
+    group_by : str
+        Column that identifies each shape.
+    type_key : str, optional
+        Column with the geometry type (as produced by `_convert_geojson_to_df`). If specified, only polygon groups
+        ('pg' and 'mp') are filtered and (multi-)points are always kept. By default, every group is filtered.
+    """
     if group_by not in df.columns:
         raise ValueError(f"Invalid columns: {df.columns}")
     valid_groups = (
@@ -455,7 +464,10 @@ def remove_invalid_points(df: pl.DataFrame, group_by: str) -> pl.DataFrame:
         .filter(pl.col("len") > 2)[group_by]
         .to_list()
     )
-    return df.filter(pl.col(group_by).is_in(valid_groups))
+    keep = pl.col(group_by).is_in(valid_groups)
+    if type_key is not None:
+        keep = keep | ~pl.col(type_key).is_in(["pg", "mp"])
+    return df.filter(keep)
 
 
 def transform_attached_shape(
@@ -561,11 +573,9 @@ def _transform_geojson_features_as_df(
     clip_func = _get_clip_func(transform_sequence, clip, as_px=as_px)
     df_transformed = []
     counter = 0
-    to_remove = []
-    for index, (_group, df_group) in enumerate(
-        tqdm(df.group_by(group_by, maintain_order=True), desc="Transforming groups", leave=False, mininterval=1),
+    for _group, df_group in tqdm(
+        df.group_by(group_by, maintain_order=True), desc="Transforming groups", leave=False, mininterval=1
     ):
-        _group = _normalize_group_name(_group)
         df_group_transformed = transform_points_df(
             transform_sequence,
             df_group.clone(),
@@ -581,27 +591,14 @@ def _transform_geojson_features_as_df(
             df_transformed.append(df_group_transformed)
         else:
             counter += 1
-            to_remove.append(index)
     if counter > 0:
         logger.warning(f"Removed {counter:,} groups with no points - {len(df_transformed)} were kept.")
-    n_to_prop = _renumber_props(n_to_prop, to_remove)
     if df_transformed:
         df_transformed = pl.concat(df_transformed, how="vertical")
-        df_transformed = remove_invalid_points(df_transformed, group_by)
+        df_transformed = remove_invalid_points(df_transformed, group_by, type_key="type")
+        # `n_to_prop` is keyed by the original `unique_index`, which is preserved in the dataframe
         return _convert_df_to_geojson(df_transformed, as_px, target_pixel_size, n_to_prop=n_to_prop)
     return []
-
-
-def _renumber_props(n_to_prop: dict[int, dict], to_remove: list[int]) -> dict[int, dict]:
-    """Renumber props."""
-    if len(n_to_prop) > 1:
-        for index in to_remove:
-            n_to_prop.pop(index)
-        n_to_prop_ = {}
-        for i, (index, props) in enumerate(n_to_prop.items()):
-            n_to_prop_[i] = props
-        n_to_prop = n_to_prop_
-    return n_to_prop
 
 
 def _transform_geojson_features(
