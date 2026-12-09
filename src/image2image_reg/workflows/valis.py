@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import typing as ty
 from copy import deepcopy
 from pathlib import Path
@@ -23,6 +24,15 @@ if ty.TYPE_CHECKING:
 logger = logger.bind(src="Valis")
 
 HAS_VALIS = is_installed("valis") and is_installed("pyvips")
+VALIS_ENV_VAR = "I2REG_ENABLE_VALIS"
+
+
+def is_valis_enabled() -> bool:
+    """Return True when Valis support was enabled by setting the I2REG_ENABLE_VALIS environment variable to 1.
+
+    Valis support is disabled by default while its known issues remain unfixed.
+    """
+    return os.environ.get(VALIS_ENV_VAR, "0") == "1"
 
 
 class ValisReg(Workflow):
@@ -50,6 +60,8 @@ class ValisReg(Workflow):
         feature_matcher: str = "RANSAC",
         **_kwargs: ty.Any,
     ):
+        if not is_valis_enabled():
+            raise RuntimeError(f"Valis support is disabled. Set {VALIS_ENV_VAR}=1 to enable it.")
         super().__init__(
             name=name,
             output_dir=output_dir,

@@ -18,6 +18,7 @@ from image2image_reg.cli.elastix import elastix
 from image2image_reg.cli.merge import merge
 from image2image_reg.cli.simple_valis import simple_valis
 from image2image_reg.cli.valis import valis
+from image2image_reg.workflows.valis import is_valis_enabled
 
 enable_compat()
 
@@ -119,9 +120,10 @@ def cli(
 
 
 cli.add_command(elastix, help_group="Registration")
-if valis:
+# Valis is disabled by default (see `is_valis_enabled`); the code is kept so it can be re-enabled.
+if valis and is_valis_enabled():
     cli.add_command(valis, help_group="Registration")
-if simple_valis:
+if simple_valis and is_valis_enabled():
     cli.add_command(simple_valis, help_group="Registration")
 cli.add_command(convert, help_group="Utility")
 cli.add_command(merge, help_group="Utility")
