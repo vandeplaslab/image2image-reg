@@ -332,3 +332,18 @@ def test_not_registered_missing_cache_keeps_stored_original_size(tmp_path, image
     _, transform_seq, _ = obj._prepare_not_registered_transform("b")
     assert transform_seq is None  # no crop transform, so the original-size transform is not applied on its own
     assert obj.original_size_transforms["b"] is stored
+
+
+def test_is_registered_requires_registration_paths(tmp_path, images):
+    """O7: a project without registration paths is not registered, but nothing is pending either."""
+    obj = _make_project(tmp_path, images)
+    assert obj.is_registered is False
+    assert obj.registration_pending is False
+
+    obj.add_registration_path("a", "b", transform=["rigid"])
+    assert obj.is_registered is False
+    assert obj.registration_pending is True
+
+    _mark_registered(obj)
+    assert obj.is_registered is True
+    assert obj.registration_pending is False

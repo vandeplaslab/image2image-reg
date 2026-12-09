@@ -122,8 +122,13 @@ class ElastixReg(Workflow):
 
     @property
     def is_registered(self) -> bool:
-        """Check if the project has been registered."""
-        return all(reg_edge.get("registered") for reg_edge in self.registration_nodes)
+        """Check if the project has registration paths and all of them have been registered."""
+        return bool(self.registration_nodes) and not self.registration_pending
+
+    @property
+    def registration_pending(self) -> bool:
+        """Check if any registration path still has to be registered (False when there are no paths)."""
+        return not all(reg_edge.get("registered") for reg_edge in self.registration_nodes)
 
     def check_registration(self) -> None:
         """Check if all registration paths have been registered."""
@@ -985,8 +990,8 @@ class ElastixReg(Workflow):
         return non_reg_modalities
 
     def _check_if_all_registered(self) -> bool:
-        """Return `is_registered`, warning when registration has not been executed."""
-        if not self.is_registered:
+        """Return False (and warn) when some registration paths have not been registered yet."""
+        if self.registration_pending:
             warn(
                 "Registration has not been executed for the graph no transformations to save. Please run register()"
                 " first.",
@@ -1298,7 +1303,7 @@ class ElastixReg(Workflow):
             else:
                 transform_seq.to_json(filename)
 
-        if not self.is_registered:
+        if self.registration_pending:
             self.check_registration()
             return
 
@@ -1695,7 +1700,7 @@ class ElastixReg(Workflow):
 
         from image2image_reg.wrapper import registration_cache_extra
 
-        if modality not in self.modalities or not self.is_registered:
+        if modality not in self.modalities or self.registration_pending:
             message = "A known modality and completed registration are required."
             raise ValueError(message)
         self.load_preprocessed_cache()

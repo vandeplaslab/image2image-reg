@@ -104,6 +104,7 @@ def test_cli_elastix_export_commands_expose_native_resolution(command):
 def test_cli_elastix_export_commands_propagate_native_resolution(runner):
     obj = MagicMock()
     obj.is_registered = True
+    obj.registration_pending = False
 
     with patch("image2image_reg.workflows.elastix.ElastixReg.from_path", return_value=obj):
         if runner is _register:

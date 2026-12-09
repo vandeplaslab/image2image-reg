@@ -165,6 +165,7 @@ def test_export_runner_continues_and_exits_non_zero() -> None:
     """One failing project does not abort the batch and the command exits with an error."""
     obj = MagicMock()
     obj.is_registered = True
+    obj.registration_pending = False
 
     def from_path(path: str) -> MagicMock:
         if path == "bad":
