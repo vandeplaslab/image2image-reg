@@ -48,6 +48,9 @@ def rigid_affine_maps() -> tuple[list[dict], sitk.Image, np.ndarray]:
         pmap = dict(Registration[name].value)
         pmap["NumberOfResolutions"] = ["2"]
         pmap["MaximumNumberOfIterations"] = ["200"]
+        # the presets' step lengths (100, 75) make the optimizer diverge on this small image, and then the result
+        # (or a 'too many samples outside the moving image' failure) depends on the global elastix RNG state
+        pmap["MaximumStepLength"] = ["2.0"]
         pmap["AutomaticTransformInitialization"] = ["true" if index == 0 else "false"]
         pmap["ResampleInterpolator"] = ["FinalLinearInterpolator"]
         pmap.pop("FixedImagePyramidSchedule", None)
