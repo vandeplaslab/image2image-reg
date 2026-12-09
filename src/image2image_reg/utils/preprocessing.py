@@ -645,14 +645,6 @@ def preprocess_spatial(
                 f" transformation in {timer(since_last=True)} ({image.GetSize()})"
             )
 
-        # crop to bbox
-        # if mask and preprocessing.use_crop:
-        #     logger.trace("Computing mask bounding box")
-        #     if preprocessing.crop_bbox is None:
-        #         mask_bbox = compute_mask_to_bbox(mask)
-        #         preprocessing.crop_bbox = mask_bbox
-        #         logger.trace(f"Computed mask bounding box: {mask_bbox}")
-
         original_size_transform = None
         if preprocessing.use_crop and (preprocessing.crop_bbox or preprocessing.crop_polygon):
             if preprocessing.crop_bbox:

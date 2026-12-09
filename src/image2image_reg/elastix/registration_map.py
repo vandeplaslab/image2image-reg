@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-OLD_TO_NEW_MAP: dict[str, str] = {}
-
 DEFAULT_REGISTRATION_PARAMETERS_MAP = {
     "rigid": {
         "AutomaticScalesEstimation": ["true"],
@@ -812,18 +810,6 @@ DEFAULT_REGISTRATION_PARAMETERS_MAP = {
             "5",
             "2",
         ],
-        # "MaximumStepLength": [
-        #     '50',
-        #     '45',
-        #     '40',
-        #     '35',
-        #     '30',
-        #     '25',
-        #     '5',
-        #     '5',
-        #     '5',
-        #     '2',
-        # ],
         "Metric": ["AdvancedMattesMutualInformation"],
         "MovingImageDimension": ["2"],
         "MovingImagePyramid": ["MovingRecursiveImagePyramid"],

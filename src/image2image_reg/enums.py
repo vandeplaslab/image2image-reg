@@ -5,11 +5,6 @@ from __future__ import annotations
 import typing as ty
 from enum import Enum
 
-if ty.TYPE_CHECKING:
-    import dask.array as da
-    import numpy as np
-    import zarr
-
 
 class ImageType(str, Enum):
     """Set the photometric interpretation of the image
@@ -57,7 +52,6 @@ NetworkTypes = ty.Literal[
     "spiral",
     "arf",
 ]
-ArrayLike = ty.Union["np.ndarray", "da.core.Array", "zarr.Array"]
 WriterMode = ty.Literal["sitk", "ome-zarr", "ome-tiff", "ome-tiff-by-plane", "ome-tiff-by-tile"]
 ValisPreprocessingMethod = ty.Literal[
     "auto",

@@ -76,7 +76,6 @@ def cli(
     no_color: bool = False,
     dev: bool = False,
     log: PathLike | None = None,
-    extra_args: tuple[str, ...] | None = None,
 ) -> None:
     """Launch registration app."""
     from koyo.faulthandler import install_segfault_handler

@@ -165,30 +165,6 @@ def transform_points_as_image(
         n_failed = n_failed_
         max_iter += 1
 
-        # logger.warning(f"Failed to transform {n_failed:,} points. Iteration {max_iter}.")
-        # indices_before_all = indices[failed_mask]
-        # # only retain the failed points (with True)
-        # failed_mask_ = np.full(n_failed, True)
-        # # failed_mask_ = failed_mask[indices_before_all]
-        # image_of_index, index_of_coords, _, _ = _prepare_transform_coordinate_image(
-        #     height, width, x[indices_before_all], y[indices_before_all]
-        # )
-        # image_of_index_transformed, _ = _transform_coordinate_image(seq, image_of_index)
-        # transformed_x_, transformed_y_, failed_mask = _cleanup_transform_coordinate_image(
-        #     image_of_index_transformed, index_of_coords
-        # )
-        # # get the difference between the before and after masks, anything that was in the 'before' should be updated
-        # # and anything that wasn't, should be left as is
-        # # get values that are true and false
-        # failed_fixed_mask = failed_mask & ~failed_mask_
-        # # get the indices of the fixed points
-        # indices_to_fix = indices_before_all[failed_fixed_mask]
-        # # get the values of the fixed points
-        # transformed_x[indices_to_fix] = transformed_x_[failed_fixed_mask]
-        # transformed_y[indices_to_fix] = transformed_y_[failed_fixed_mask]
-        # indices = indices_before_all
-        # n_failed = failed_mask.sum()
-        # max_iter += 1
     transformed_x, transformed_y = _transform_transformed_from_px_to_um(
         transformed_x,
         transformed_y,
@@ -579,9 +555,6 @@ def _transform_geojson_features_as_df(
 
     df, n_to_prop = _convert_geojson_to_df(geojson_data, is_px, source_pixel_size)
     group_by = "unique_index" if df["unique_index"].n_unique() > 1 else "outer"
-    # don't remove all points if data is not actually a shape in the form of points
-    if not group_by and clip == "remove":
-        clip = "part-remove"
     clip_func = _get_clip_func(transform_sequence, clip, as_px=as_px)
     df_transformed = []
     counter = 0

@@ -433,7 +433,6 @@ class TransformSequence(TransformMixin):
         self.resampler: sitk.ResampleImageFilter | None = None
         self._composite_transform: sitk.CompositeTransform | None = None
         self._reverse_composite_transform: sitk.CompositeTransform | None = None
-        self._inverse_composite_transform: sitk.CompositeTransform | None = None
         self._reverse_inverse_composite_transform: sitk.CompositeTransform | None = None
         self._n_transforms = 0
 
@@ -662,15 +661,13 @@ class TransformSequence(TransformMixin):
         return cls(transforms, transform_sequence_index)
 
     @classmethod
-    def read_partial_and_full(cls, path: PathLike, delay: bool = False) -> tuple[TransformSequence, TransformSequence]:
+    def read_partial_and_full(cls, path: PathLike) -> tuple[TransformSequence, TransformSequence]:
         """Load a transform sequence from a path.
 
         Parameters
         ----------
         path : PathLike
             Path to transform sequence file.
-        delay : bool
-            Delay initialization of the transform sequence.
         """
         data = read_json(path)
         transforms, transform_sequence_index = _read_elastix_transform(data, first=False, skip_initial=False)
@@ -809,65 +806,7 @@ def _read_final_elastix_transform(path: PathLike) -> tuple[list[dict[str, list[s
             transforms.append(tform)
             transform_sequence_index.append(index)
         return transforms, transform_sequence_index
-    # elif path.suffixes == [".json"]:
-    #     return _read_elastix_transform(path)
     raise ValueError(  # noqa: TRY003
         f"Cannot read final elastix transform. Supported file formats: '.json', '.elastix.json', '.elastix.json.gz'."
         f"\nYou provided: {path.name}"
     )
-
-
-# CLEANUP
-# def _invert_bspline_transform(tx, output_size, output_origin, output_spacing, output_direction):
-#     displacement_field_image = sitk.TransformToDisplacementField(
-#         tx, sitk.sitkVectorFloat64, output_size, output_origin, output_spacing, output_direction
-#     )
-#     return _invert_displacement_field_image(displacement_field_image)
-#
-# def _invert_displacement_field_transform(tx):
-#     return _invert_displacement_field_image(sitk.DisplacementFieldTransform(tx).GetDisplacementField())
-#
-# def _invert_displacement_field_image(displacement_field_image):
-#     # SimpleITK supports three different filters for inverting a displacement field
-#     # arbitrary selection used with default values
-#     return sitk.DisplacementFieldTransform(sitk.InvertDisplacementField(displacement_field_image))
-
-# return self._inverse_composite_transformtra
-# inverted_transform_list = []
-# # for transform in self.transforms:
-# for transform in reversed(self.transforms):
-#     print(transform)
-#     tx = transform.itk_transform
-#     ttype = tx.GetTransformEnum()
-#     if ttype is sitk.sitkDisplacementField:
-#         inverted_transform_list.append(_invert_displacement_field_transform(tx))
-#     elif ttype is sitk.sitkBSplineTransform:
-#         physical_size = tx.GetTransformDomainPhysicalDimensions()
-#         grid_spacing = transform.output_spacing
-#         grid_size = [int(phys_sz / spc + 1) for phys_sz, spc in zip(physical_size, grid_spacing)]
-#         displacement_field_image = sitk.TransformToDisplacementField(
-#             tx,
-#             outputPixelType=sitk.sitkVectorFloat64,
-#             size=grid_size,
-#             outputOrigin=tx.GetTransformDomainOrigin(),
-#             outputSpacing=grid_spacing,
-#             outputDirection=tx.GetTransformDomainDirection(),
-#         )
-#         displacement_field_inverter = sitk.InvertDisplacementFieldImageFilter()
-#         displacement_field_inverter.SetMaximumNumberOfIterations(100)
-#         displacement_field_inverter.SetEnforceBoundaryCondition(True)
-#         inverted_transform_list.append(
-#             sitk.DisplacementFieldTransform(displacement_field_inverter.Execute(displacement_field_image))
-#         )
-#         # inverted_transform_list.append(
-#         #     _invert_bspline_transform(
-#         #         tx,
-#         #         transform.output_size,
-#         #         transform.output_origin,
-#         #         transform.output_spacing,
-#         #         transform.output_direction,
-#         #     )
-#         # )
-#     else:
-#         inverted_transform_list.append(tx.GetInverse())
-# self._inverse_composite_transform = sitk.CompositeTransform(inverted_transform_list)

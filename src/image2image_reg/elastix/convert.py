@@ -93,22 +93,6 @@ def bspline_elx_to_itk2d(tform: dict) -> sitk.BSplineTransform:
     return bspline2d
 
 
-# def bspline_itk2d_to_dict(tform: sitk.BSplineTransform) -> dict:
-#     """Convert ITK BSpline transform to dictionary."""
-#     from image2image_reg.elastix.transformation_map import BASE_BSPLINE_TRANSFORM
-#
-#     out = deepcopy(BASE_BSPLINE_TRANSFORM)
-#     out["Origin"] = [str(pt) for pt in tform.GetTransformDomainOrigin()]
-#     out["Size"] = [str(s) for s in tform.GetTransformDomainPhysicalDimensions()]
-#     out["Direction"] = [str(d) for d in tform.GetTransformDomainDirection()]
-#     out["GridSize"] = [str(s) for s in tform.GetFixedParameters()[:2]]
-#     out["GridOrigin"] = [str(o) for o in tform.GetFixedParameters()[2:4]]
-#     out["GridSpacing"] = [str(s) for s in tform.GetFixedParameters()[4:6]]
-#     out["GridDirection"] = [str(d) for d in tform.GetFixedParameters()[6:]]
-#     out["TransformParameters"] = [str(p) for p in tform.GetParameters()]
-#     return out
-
-
 def convert_to_itk(tform: dict) -> sitk.Transform:
     """Convert Elastix transform to ITK transform."""
     itk_tform: sitk.Euler2DTransform | sitk.Similarity2DTransform | sitk.AffineTransform | sitk.BSplineTransform

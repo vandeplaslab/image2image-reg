@@ -100,11 +100,6 @@ def parse_max_registration_pixels(ctx: click.Context, param: click.Parameter, va
     return pixels
 
 
-def is_valis(project_dir: Path) -> bool:
-    """Check if project is a Valis project."""
-    return Path(project_dir).suffix in [".valis", ".i2valis"]
-
-
 @click.group("elastix", cls=GroupedGroup)
 def elastix() -> None:
     """Elastix whole-slide image registration."""
