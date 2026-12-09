@@ -62,6 +62,7 @@ dependencies = [
     "dask",
     "matplotlib",
     "natsort",
+    "numba>=0.60",  # first release supporting numpy 2
     "pyyaml",
     "scipy",
     "shapely",
