@@ -12,10 +12,28 @@ from image2image_reg.elastix.registration_map import DEFAULT_REGISTRATION_PARAME
 
 def _elx_lineparser(
     line: str,
+    strict: bool = False,
 ) -> tuple[str, list[str]] | tuple[None, None]:
+    """Parse a single line of an elastix parameter file.
+
+    Parameters
+    ----------
+    line : str
+        Line of the file, e.g. `(Transform "EulerTransform")`.
+    strict : bool, optional
+        If True, a non-empty, non-comment line that is not a `(key value ...)` entry raises a `ValueError` instead
+        of being skipped, by default False.
+
+    Returns
+    -------
+    tuple
+        Parameter name and its values, or (None, None) for lines without a parameter.
+    """
     line = line.strip()
     if not line or line.startswith(("//", "#")):
         return None, None
+    if strict and not line.startswith("("):
+        raise ValueError(f"Malformed Elastix parameter line: {line}")
     if line.startswith("("):
         if not line.endswith(")"):
             raise ValueError(f"Malformed Elastix parameter line: {line}")

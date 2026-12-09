@@ -155,6 +155,7 @@ def _normalize_channel_axis_for_preprocessing(array: ty.Any, reader: BaseReader)
 
 
 def _resample_mask_to_image(mask: sitk.Image | None, image: sitk.Image) -> sitk.Image | None:
+    """Resample a mask onto an image grid (nearest neighbour), returning it unchanged if the sizes already match."""
     if mask is None or mask.GetSize() == image.GetSize():
         return mask
     transform = sitk.Transform(image.GetDimension(), sitk.sitkIdentity)

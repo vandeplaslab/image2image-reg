@@ -16,6 +16,7 @@ from koyo.typing import PathLike
 from loguru import logger
 from tqdm import tqdm
 
+from image2image_reg.constants import ELX_TO_ITK_INTERPOLATORS
 from image2image_reg.elastix.convert import convert_to_itk
 
 
@@ -69,6 +70,41 @@ def transform_points(
     if as_px:
         transformed_points = transformed_points * inv_target_pixel_size
     return transformed_points
+
+
+def compose_itk_transforms(transforms: ty.Iterable[sitk.Transform]) -> sitk.CompositeTransform:
+    """Compose 2D ITK transforms into a single composite transform.
+
+    Parameters
+    ----------
+    transforms : Iterable[sitk.Transform]
+        Transforms, added to the composite in the given order.
+    """
+    composite_transform = sitk.CompositeTransform(2)  # type: ignore[no-untyped-call]
+    for transform in transforms:
+        composite_transform.AddTransform(transform)  # type: ignore[no-untyped-call]
+    return composite_transform
+
+
+def build_resampler(reference: TransformMixin, transform: sitk.Transform | None = None) -> sitk.ResampleImageFilter:
+    """Create a resampler that uses the output grid and interpolator of `reference`.
+
+    Parameters
+    ----------
+    reference : TransformMixin
+        Transform (or sequence) whose output origin, direction, size, spacing and resample interpolator are used.
+    transform : sitk.Transform, optional
+        Transform set on the resampler. If None, the resampler keeps its default (identity) transform.
+    """
+    resampler = sitk.ResampleImageFilter()  # type: ignore[no-untyped-call]
+    resampler.SetOutputOrigin(reference.output_origin)  # type: ignore[no-untyped-call]
+    resampler.SetOutputDirection(reference.output_direction)  # type: ignore[no-untyped-call]
+    resampler.SetSize(reference.output_size)  # type: ignore[no-untyped-call]
+    resampler.SetOutputSpacing(reference.output_spacing)  # type: ignore[no-untyped-call]
+    resampler.SetInterpolator(ELX_TO_ITK_INTERPOLATORS[reference.resample_interpolator])  # type: ignore[no-untyped-call]
+    if transform is not None:
+        resampler.SetTransform(transform)  # type: ignore[no-untyped-call]
+    return resampler
 
 
 class TransformMixin:
@@ -191,23 +227,9 @@ class TransformMixin:
 
     def _build_resampler(self, inverse: bool = False) -> None:
         """Build resampler."""
-        from image2image_reg.constants import ELX_TO_ITK_INTERPOLATORS
-
         if any(v is None for v in [self.output_origin, self.output_size, self.output_spacing, self.output_direction]):
             raise ValueError("Output parameters not set, call `set_output_params` first")
-
-        interpolator = ELX_TO_ITK_INTERPOLATORS[self.resample_interpolator]
-
-        resampler = sitk.ResampleImageFilter()  # type: ignore[no-untyped-call]
-        resampler.SetOutputOrigin(self.output_origin)  # type: ignore[no-untyped-call]
-        resampler.SetOutputDirection(self.output_direction)  # type: ignore[no-untyped-call]
-        resampler.SetSize(self.output_size)  # type: ignore[no-untyped-call]
-        resampler.SetOutputSpacing(self.output_spacing)  # type: ignore[no-untyped-call]
-        resampler.SetInterpolator(interpolator)  # type: ignore[no-untyped-call]
-        resampler.SetTransform(  # type: ignore[no-untyped-call]
-            self.final_transform if not inverse else self.inverse_final_transform,
-        )
-        self.resampler = resampler
+        self.resampler = build_resampler(self, self.final_transform if not inverse else self.inverse_final_transform)
 
     def set_output_size(self, output_size: tuple[int, int]) -> None:
         """Set output size."""
@@ -628,43 +650,30 @@ class TransformSequence(TransformMixin):
 
     def _build_composite_transform(self) -> sitk.CompositeTransform:
         """Build composite transform from a list of transforms."""
-        composite_transform = sitk.CompositeTransform(2)  # type: ignore[no-untyped-call]
-        for transform in self.transform_iterator():
-            composite_transform.AddTransform(transform.itk_transform)  # type: ignore[has-type,no-untyped-call]
-
+        composite_transform = compose_itk_transforms(t.itk_transform for t in self.transform_iterator())
         self._composite_transform = composite_transform
         self.is_linear = composite_transform.IsLinear()  # type: ignore[no-untyped-call]
         return self._composite_transform
 
     def _build_reverse_composite_transform(self) -> sitk.CompositeTransform:
         """Build composite transform from a list of transforms."""
-        composite_transform = sitk.CompositeTransform(2)  # type: ignore[no-untyped-call]
-        for transform in self.transform_iterator(reverse=True):
-            composite_transform.AddTransform(transform.itk_transform)  # type: ignore[no-untyped-call]
-        return composite_transform
+        return compose_itk_transforms(t.itk_transform for t in self.transform_iterator(reverse=True))
 
     def _build_inverse_composite_transform(self) -> sitk.CompositeTransform:
         """Build inverse composite transform.
 
         Maps from moving to fixed space.
         """
-        composite_transform = sitk.CompositeTransform(2)  # type: ignore[no-untyped-call]
-
         # this might be counter-intuitive, but we need to reverse the order of the transforms if we are going
         # from moving to fixed and we are applying the inverse transformation
-        for transform in self.transform_iterator(reverse=True):
-            composite_transform.AddTransform(transform.inverse_transform)  # type: ignore[no-untyped-call]
-        return composite_transform
+        return compose_itk_transforms(t.inverse_transform for t in self.transform_iterator(reverse=True))
 
     def _build_reverse_inverse_composite_transform(self) -> sitk.CompositeTransform:
         """Build inverse composite transform.
 
         Maps from fixed to moving space.
         """
-        composite_transform = sitk.CompositeTransform(2)  # type: ignore[no-untyped-call]
-        for transform in self.transform_iterator():
-            composite_transform.AddTransform(transform.inverse_transform)  # type: ignore[no-untyped-call]
-        return composite_transform
+        return compose_itk_transforms(t.inverse_transform for t in self.transform_iterator())
 
     @classmethod
     def from_path(cls, path: PathLike, first: bool = False, skip_initial: bool = False) -> TransformSequence:

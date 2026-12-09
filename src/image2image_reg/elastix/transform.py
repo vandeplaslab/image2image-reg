@@ -385,38 +385,18 @@ def transform_attached_point(
     clip_func = _get_clip_func(transform_sequence, clip, as_px=is_in_px)
     need_to_split = len(df[group_by].unique()) != len(df) if group_by else False
     if (group_by and need_to_split) and not as_image:
-        df_transformed = []
-        n_removed = 0
-        for _group, df_group in tqdm(
-            df.group_by(group_by, maintain_order=True),
-            desc="Transforming groups",
-            leave=False,
-            mininterval=1,
-        ):
-            df_group_transformed = transform_points_df(
-                transform_sequence,
-                df_group.clone(),
-                in_px=is_in_px,
-                as_px=is_in_px,
-                x_key=x_key,
-                y_key=y_key,
-                replace=True,
-                source_pixel_size=source_pixel_size,
-                silent=True,
-                as_image=as_image,
-                image_shape=image_shape,
-                clip_func=clip_func,
-            )
-            if len(df_group_transformed) > 0:
-                df_transformed.append(df_group_transformed)
-            else:
-                n_removed += 1
-        if n_removed > 0:
-            logger.warning(f"Removed {n_removed:,} groups with no points - {len(df_transformed)} were kept.")
-        if df_transformed:
-            df_transformed = pl.concat(df_transformed, how="vertical")
-            df_transformed = remove_invalid_points(df_transformed, group_by)
-        else:
+        df_transformed = _transform_groups_df(
+            transform_sequence,
+            df,
+            group_by,
+            in_px=is_in_px,
+            as_px=is_in_px,
+            source_pixel_size=source_pixel_size,
+            clip_func=clip_func,
+            x_key=x_key,
+            y_key=y_key,
+        )
+        if df_transformed is None:
             df_transformed = pl.DataFrame()
     else:
         df_transformed = transform_points_df(
@@ -442,6 +422,80 @@ def transform_attached_point(
     else:
         raise ValueError(f"Invalid file extension: {path.suffix}")
     return Path(output_path)
+
+
+def _transform_groups_df(
+    transform_sequence: TransformSequence,
+    df: pl.DataFrame,
+    group_by: str,
+    in_px: bool,
+    as_px: bool,
+    source_pixel_size: float,
+    clip_func: ClipFunc,
+    x_key: str = "x",
+    y_key: str = "y",
+    type_key: str | None = None,
+) -> pl.DataFrame | None:
+    """Transform each `group_by` group of points separately and drop groups that end up empty or too small.
+
+    Parameters
+    ----------
+    transform_sequence : TransformSequence
+        Transform sequence.
+    df : pl.DataFrame
+        Dataframe with points.
+    group_by : str
+        Column that identifies each shape.
+    in_px : bool
+        Whether input coordinates are in pixels.
+    as_px : bool
+        Whether to return coordinates in pixels.
+    source_pixel_size : float
+        Pixel size of the source image.
+    clip_func : ClipFunc
+        Function used to clip/remove points outside of the image.
+    x_key : str, optional
+        X column key, by default "x".
+    y_key : str, optional
+        Y column key, by default "y".
+    type_key : str, optional
+        Geometry type column passed to `remove_invalid_points`.
+
+    Returns
+    -------
+    pl.DataFrame or None
+        Transformed points, or None if every group was removed.
+    """
+    df_transformed = []
+    n_removed = 0
+    for _group, df_group in tqdm(
+        df.group_by(group_by, maintain_order=True),
+        desc="Transforming groups",
+        leave=False,
+        mininterval=1,
+    ):
+        df_group_transformed = transform_points_df(
+            transform_sequence,
+            df_group.clone(),
+            in_px=in_px,
+            as_px=as_px,
+            x_key=x_key,
+            y_key=y_key,
+            replace=True,
+            source_pixel_size=source_pixel_size,
+            silent=True,
+            as_image=False,
+            clip_func=clip_func,
+        )
+        if len(df_group_transformed) > 0:
+            df_transformed.append(df_group_transformed)
+        else:
+            n_removed += 1
+    if n_removed > 0:
+        logger.warning(f"Removed {n_removed:,} groups with no points - {len(df_transformed)} were kept.")
+    if not df_transformed:
+        return None
+    return remove_invalid_points(pl.concat(df_transformed, how="vertical"), group_by, type_key=type_key)
 
 
 def remove_invalid_points(df: pl.DataFrame, group_by: str, type_key: str | None = None) -> pl.DataFrame:
@@ -572,34 +626,20 @@ def _transform_geojson_features_as_df(
     df, n_to_prop = _convert_geojson_to_df(geojson_data, is_px, source_pixel_size)
     group_by = "unique_index" if df["unique_index"].n_unique() > 1 else "outer"
     clip_func = _get_clip_func(transform_sequence, clip, as_px=as_px)
-    df_transformed = []
-    counter = 0
-    for _group, df_group in tqdm(
-        df.group_by(group_by, maintain_order=True), desc="Transforming groups", leave=False, mininterval=1
-    ):
-        df_group_transformed = transform_points_df(
-            transform_sequence,
-            df_group.clone(),
-            in_px=is_px,
-            as_px=as_px,
-            replace=True,
-            source_pixel_size=source_pixel_size,
-            silent=True,
-            as_image=False,
-            clip_func=clip_func,
-        )
-        if len(df_group_transformed) > 0:
-            df_transformed.append(df_group_transformed)
-        else:
-            counter += 1
-    if counter > 0:
-        logger.warning(f"Removed {counter:,} groups with no points - {len(df_transformed)} were kept.")
-    if df_transformed:
-        df_transformed = pl.concat(df_transformed, how="vertical")
-        df_transformed = remove_invalid_points(df_transformed, group_by, type_key="type")
-        # `n_to_prop` is keyed by the original `unique_index`, which is preserved in the dataframe
-        return _convert_df_to_geojson(df_transformed, as_px, target_pixel_size, n_to_prop=n_to_prop)
-    return []
+    df_transformed = _transform_groups_df(
+        transform_sequence,
+        df,
+        group_by,
+        in_px=is_px,
+        as_px=as_px,
+        source_pixel_size=source_pixel_size,
+        clip_func=clip_func,
+        type_key="type",
+    )
+    if df_transformed is None:
+        return []
+    # `n_to_prop` is keyed by the original `unique_index`, which is preserved in the dataframe
+    return _convert_df_to_geojson(df_transformed, as_px, target_pixel_size, n_to_prop=n_to_prop)
 
 
 def _transform_geojson_features(
@@ -694,6 +734,8 @@ def transform_images_for_pyramid(
     """Transform all images."""
     import SimpleITK as sitk
 
+    from image2image_reg.utils.preprocessing import resize_image
+
     reader = wrapper.reader
     channel_axis, _n_channels = reader.get_channel_axis_and_n_channels()
     channel_axis = channel_axis or 0
@@ -740,31 +782,3 @@ def transform_images_debug_for_pyramid(
             transformed.append(sitk.GetArrayFromImage(transform_sequence_(image)))
         transformed_[transform_index] = np.stack(transformed, axis=channel_axis)
     return transformed
-
-
-def resize_image(array: np.ndarray, resolution: float, max_size: int = 1_024) -> tuple[np.ndarray | float]:
-    """Resize the image to a maximum size.
-
-    Parameters
-    ----------
-    array : np.ndarray
-        Image, which could be 2D, RGB or multichannel.
-    resolution : float
-        Resolution for the image in microns per pixel.
-    max_size : int
-        Maximum size in pixels. This will be applied to the longest dimension of the image.
-    """
-    import cv2
-
-    shape = array.shape
-
-    height, width = shape
-    longest_dim = max(height, width)
-    if longest_dim > max_size:
-        scale_factor = max_size / longest_dim
-        new_width = int(width * scale_factor)
-        new_height = int(height * scale_factor)
-
-        array = cv2.resize(array, (new_width, new_height), interpolation=cv2.INTER_AREA)
-        resolution = resolution / scale_factor
-    return array, resolution
