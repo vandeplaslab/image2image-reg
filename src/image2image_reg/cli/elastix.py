@@ -1082,8 +1082,10 @@ def _export(
         if has_i2i and viewer:
             open_in_viewer(obj.project_dir)
         return path, True
-    except Exception:
-        logger.exception(f"Failed to export {path}.")
+    except Exception as exc:
+        from koyo.system import reraise_exception_if_debug
+
+        reraise_exception_if_debug(exc, f"Failed to export {path}.")
         return path, False
 
 

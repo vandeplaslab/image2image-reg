@@ -161,6 +161,13 @@ def test_export_collects_any_error() -> None:
         )
 
 
+def test_export_reraises_in_dev_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With DEV_MODE=1 the export error surfaces instead of being swallowed."""
+    monkeypatch.setenv("DEV_MODE", "1")
+    with patch.object(ElastixReg, "from_path", side_effect=RuntimeError("boom")), pytest.raises(RuntimeError):
+        _export("project", "ome-tiff", True, False, None, None, None, False, False, True, None)
+
+
 def test_export_runner_continues_and_exits_non_zero() -> None:
     """One failing project does not abort the batch and the command exits with an error."""
     obj = MagicMock()
