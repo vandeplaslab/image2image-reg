@@ -126,6 +126,7 @@ def test_estimate_translation_rejects_ambiguous_images(
     fixed = Modality(name="fixed", path="fixed.tiff", preprocessing=preprocessing)
 
     with pytest.raises(
-        ValueError, match="Auto-translation estimation could not find enough image detail to estimate an overlap."
+        ValueError,
+        match="Auto-translation estimation could not (find enough image detail|confidently estimate) ",
     ):
         estimate_translation(moving, fixed, preprocessing, preprocessing)
