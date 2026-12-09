@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import typing as ty
-from contextlib import suppress
 from pathlib import Path
 
 import click
@@ -119,7 +118,6 @@ def elastix() -> None:
     default=True,
     show_default=True,
 )
-@modality_single_
 @click.option(
     "-n",
     "--name",
@@ -331,23 +329,25 @@ def add_modality_runner(
         Parameter("Masks", "-m/--mask", masks),
         Parameter("Mask bounding box", "-b/--mask_bbox", mask_bbox),
         Parameter("Pre-processing", "-P/--preprocessing", preprocessings),
-        Parameter("Method", "-M/--method", methods),
+        *([Parameter("Method", "-M/--method", methods)] if valis else []),
         Parameter("Affine", "-A/--affine", affines),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
     obj = ElastixReg.from_path(project_dir) if not valis else ValisReg.from_path(project_dir)
     obj.set_logger()
     for name, path, mask, preprocessing, affine, method in zip(
         names, paths, masks, preprocessings, affines, methods, strict=False
     ):
+        pre = get_preprocessing(preprocessing, affine, method=method if valis else None)
         obj.auto_add_modality(
             name,
             path,
-            preprocessing=get_preprocessing(preprocessing, affine, method=method if valis else None),
+            preprocessing=pre,
             mask=mask,
             mask_bbox=mask_bbox,
             overwrite=overwrite,
-            method=method,
+            # pass the resolved method (e.g. "auto" -> "MaxIntensityProjection") so it's not overwritten
+            method=pre.method if pre is not None else None,
         )
         if reference and hasattr(obj, "set_reference"):
             obj.set_reference(path=path)
@@ -390,7 +390,7 @@ def add_modality_runner(
 @click.option(
     "-T",
     "--through",
-    help="Source modality.",
+    help="Through modality.",
     type=click.STRING,
     show_default=True,
     required=False,
@@ -444,8 +444,8 @@ def add_path_runner(
         Parameter("Target", "-t/--target", target),
         Parameter("Through", "-T/--through", through),
         Parameter("Registration", "-R/--registration", registration),
-        Parameter("Source pre-processing", "-P/--source_preprocessing", source_preprocessing),
-        Parameter("Target pre-processing", "-S/--target_preprocessing", target_preprocessing),
+        Parameter("Source pre-processing", "-S/--source_preprocessing", source_preprocessing),
+        Parameter("Target pre-processing", "-P/--target_preprocessing", target_preprocessing),
     )
     obj = ElastixReg.from_path(project_dir)
     obj.set_logger()
@@ -479,7 +479,7 @@ def add_attachment_runner(
     """Add attachment modality."""
     from image2image_reg.workflows import ElastixReg, ValisReg
 
-    if not isinstance(paths, list | tuple):
+    if not isinstance(names, list | tuple):
         names = [names]
     if not isinstance(paths, list | tuple):
         paths = [paths]
@@ -587,7 +587,7 @@ def add_shape_runner(
     )
     obj = ElastixReg.from_path(project_dir) if not valis else ValisReg.from_path(project_dir)
     obj.set_logger()
-    obj.add_attachment_geojson(attach_to, name, paths)
+    obj.add_attachment_geojson(attach_to, name, paths, pixel_size)
     obj.save()
 
 
@@ -661,16 +661,16 @@ def preprocess_runner(
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Number of parallel actions", "-n/--n_parallel", n_parallel),
+        Parameter("Number of parallel actions", "-j/--n_parallel", n_parallel),
         Parameter("Parallel mode", "-P/--parallel_mode", parallel_mode),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
 
     with MeasureTimer() as timer:
         if n_parallel > 1 and len(paths) > 1 and parallel_mode == "outer":
             logger.trace(f"Running {n_parallel} actions in parallel.")
             with WorkerPool(n_parallel) as pool:
-                args = [(path, n_parallel, overwrite) for path in paths]
+                args = [(path, 1, overwrite) for path in paths]
                 for path in pool.imap(_preprocess, args):
                     logger.info(f"Finished processing {path} in {timer(since_last=True)}")
         else:
@@ -816,10 +816,10 @@ def register_runner(
         Parameter("Write images in original size", "--original_size/--no_original_size", original_size),
         Parameter("Write native-resolution images", "--native_resolution/--no_native_resolution", native_resolution),
         Parameter("Write images as uint8", "--as_uint8/--no_as_uint8", as_uint8),
-        Parameter("Rename", "-rename/--no_rename", rename),
-        Parameter("Number of parallel actions", "-n/--n_parallel", n_parallel),
+        Parameter("Rename", "--rename/--no_rename", rename),
+        Parameter("Number of parallel actions", "-j/--n_parallel", n_parallel),
         Parameter("Open in viewer", "-V/--viewer", viewer),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
 
     errors = []
@@ -960,8 +960,8 @@ def preview_runner(paths: ty.Sequence[str], pyramid: int, overwrite: bool = Fals
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Source directories", "-l/--pyramid", pyramid),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Pyramid level", "-l/--pyramid", pyramid),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
 
     for path in paths:
@@ -1073,7 +1073,7 @@ def export_runner(
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Number of parallel actions", "-n/--n_parallel", n_parallel),
+        Parameter("Number of parallel actions", "-j/--n_parallel", n_parallel),
         Parameter("Output format", "-f/--fmt", fmt),
         Parameter("Write registered images", "--write_registered/--no_write_registered", write_registered),
         Parameter(
@@ -1081,14 +1081,14 @@ def export_runner(
             "--write_not_registered/--no_write_not_registered",
             write_not_registered,
         ),
-        Parameter("Write not-registered images", "--write_attached/--no_write_attached", write_attached),
+        Parameter("Write attached images", "--write_attached/--no_write_attached", write_attached),
         Parameter("Write merged images", "--write_merged/--no_write_merged", write_merged),
         Parameter("Remove merged images", "--remove_merged/--no_remove_merged", remove_merged),
         Parameter("Write images in original size", "--original_size/--no_original_size", original_size),
         Parameter("Write native-resolution images", "--native_resolution/--no_native_resolution", native_resolution),
         Parameter("Write images as uint8", "--as_uint8/--no_as_uint8", as_uint8),
-        Parameter("Rename", "-rename/--no_rename", rename),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Rename", "--rename/--no_rename", rename),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
 
     errors = []
@@ -1214,7 +1214,7 @@ def _export(
         if has_i2i and viewer:
             open_in_viewer(obj.project_dir)
         return path, True
-    except ValueError:
+    except Exception:
         logger.exception(f"Failed to export {path}.")
         return path, False
 
@@ -1231,10 +1231,9 @@ def final_cmd(
     write_registered: bool = True,
     write_not_registered: bool = True,
     write_attached: bool = True,
-    gzip: bool = True,
 ) -> None:
     """Export final transformations."""
-    final_runner(project_dir, original_size, write_registered, write_not_registered, write_attached, gzip=gzip)
+    final_runner(project_dir, original_size, write_registered, write_not_registered, write_attached)
 
 
 def final_runner(
@@ -1250,7 +1249,7 @@ def final_runner(
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Original size", "-o/--original_size/-O/--no_original_size", original_size),
+        Parameter("Original size", "-o/--original_size/-x/--no_original_size", original_size),
         Parameter("Write registered", "--write_registered/--no_write_registered", write_registered),
         Parameter("Write not-registered", "--write_not_registered/--no_write_not_registered", write_not_registered),
         Parameter("Write attached", "--write_attached/--no_write_attached", write_attached),
@@ -1425,16 +1424,16 @@ def clear_runner(
     from image2image_reg.workflows import ElastixReg
 
     if all_:
-        cache = image = transformations = progress = True
+        cache = image = transformations = final = progress = overlap = True
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Don't clear cache", "--cache", cache),
-        Parameter("Don't clear images", "--image", image),
-        Parameter("Don't clear transformations", "--transformations", transformations),
-        Parameter("Don't clear final transformations", "--final", final),
-        Parameter("Don't clear progress", "--progress", progress),
-        Parameter("Don't clear overlap", "--overlap", overlap),
+        Parameter("Clear cache", "--cache", cache),
+        Parameter("Clear images", "--image", image),
+        Parameter("Clear transformations", "--transformations", transformations),
+        Parameter("Clear final transformations", "--final", final),
+        Parameter("Clear progress", "--progress", progress),
+        Parameter("Clear overlap", "--overlap", overlap),
     )
 
     with MeasureTimer() as timer:
@@ -1488,17 +1487,19 @@ def update_runner(
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Source directories", "--source_dirs", source_dirs),
+        Parameter("Source directories", "-s/--source_dir", source_dirs),
         Parameter("Recursive", "-R/--recursive", recursive),
     )
 
     for path in paths:
         klass = ElastixReg if not valis else ValisReg
         klass.update_paths(path, source_dirs, recursive=recursive)
-        with suppress(ValueError):
+        try:
             obj = klass.from_path(path)
             obj.set_logger()
             obj.validate(allow_not_registered=True, require_paths=True)
+        except ValueError:
+            logger.exception(f"Failed to validate {path} after updating paths.")
 
 
 def open_in_viewer(project_dir: PathLike) -> None:
@@ -1509,7 +1510,7 @@ def open_in_viewer(project_dir: PathLike) -> None:
     from image2image.main import run
 
     image_dir = Path(project_dir) / "Images"
-    if not image_dir.exists() and len(list(image_dir.glob("*.ome.iff"))) == 0:
+    if not image_dir.exists() or len(list(image_dir.glob("*.ome.tiff"))) == 0:
         warning_msg(f"No images found in {image_dir}. Cannot open viewer.")
         return
     run(tool="viewer", image_dir=image_dir)

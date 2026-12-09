@@ -51,9 +51,10 @@ def test_polygon():
 
     mask = poly.to_mask((100, 100))
     assert mask.shape == (100, 100), "Shape should be (100, 100)"
-    assert mask.max() == 255, "Max value should be 255"
+    assert mask.dtype == bool, "Default dtype should be bool"
+    assert mask.max() == 1, "Max value should be 1"
 
-    mask = poly.to_mask((150, 100))
+    mask = poly.to_mask((150, 100), dtype=np.uint8, value=255)
     assert mask.shape == (150, 100), "Shape should be (150, 100)"
     assert mask.max() == 255, "Max value should be 255"
 
@@ -79,9 +80,10 @@ def test_polygon_list():
 
     mask = poly.to_mask((100, 100))
     assert mask.shape == (100, 100), "Shape should be (100, 100)"
-    assert mask.max() == 255, "Max value should be 255"
+    assert mask.dtype == bool, "Default dtype should be bool"
+    assert mask.max() == 1, "Max value should be 1"
 
-    mask = poly.to_mask((150, 100))
+    mask = poly.to_mask((150, 100), dtype=np.uint8, value=255)
     assert mask.shape == (150, 100), "Shape should be (150, 100)"
     assert mask.max() == 255, "Max value should be 255"
 

@@ -45,7 +45,7 @@ as_uint8_ = click.option(
     show_default=True,
 )
 original_size_ = click.option(
-    "-o/-O",
+    "-o/-x",
     "--original_size/--no_original_size",
     help="Write images in their original size after applying transformations.",
     is_flag=True,
@@ -327,11 +327,15 @@ def get_preprocessing(
             raise ValueError("Affine must be a JSON file.")
         # will be automatically converted to a numpy array
         pre.affine = affine  # type: ignore[assignment]
+    if pre is None:
+        return None
     if method == "auto":
         if preprocessing in ["dark", "fluorescence"]:
             pre.method = "MaxIntensityProjection"
         elif preprocessing in ["light", "brightfield"]:
             pre.method = "ColorfulStandardizer"
+        else:
+            pre.method = "I2RegPreprocessor"
     elif method is not None:
         pre.method = method
     return pre

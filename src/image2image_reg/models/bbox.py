@@ -38,22 +38,27 @@ class MaskMixin:
         return output_dir / f"{name}_{self.mask_type}.tiff"
 
 
-def _transform_to_polygon(v: np.ndarray) -> Polygon:
-    """Transform to bounding box."""
+def _transform_to_polygon(v: np.ndarray | list | Polygon | None) -> Polygon | None:
+    """Transform to polygon.
+
+    A list can either be a single polygon (list of xy points) or a list of polygons (list of lists of xy points).
+    """
     if v is None:
         return None
     if isinstance(v, list):
         if not v:
             raise ValueError("Polygon must have at least 1 value")
-        v = [np.array(v_) for v_ in v] if isinstance(v[0], (list, np.ndarray)) else [np.array(v)]
-        return Polygon(v)
+        # list of polygons - each item is an array of xy points
+        if isinstance(v[0], (list, np.ndarray)) and np.asarray(v[0]).ndim == 2:
+            return Polygon([np.asarray(v_) for v_ in v])
+        return Polygon([np.asarray(v)])
     if isinstance(v, Polygon):
         return v
     return Polygon(v)
 
 
 class Polygon(MaskMixin):
-    """Polygon where data is in yx format."""
+    """Polygon where data is in xy format."""
 
     xy: np.ndarray
     mask_type: str = "polygon"
@@ -71,13 +76,12 @@ class Polygon(MaskMixin):
         """Return mask."""
         import cv2
 
-        dtype = np.uint8
-        mask = np.zeros(image_shape, dtype=dtype)
-        if isinstance(self.xy, list):
-            for xy in self.xy:
-                mask = cv2.fillPoly(mask, pts=[xy.astype(np.int32)], color=np.iinfo(dtype).max)
-            return mask
-        return cv2.fillPoly(mask, pts=[self.xy.astype(np.int32)], color=np.iinfo(dtype).max)
+        filled = np.zeros(image_shape, dtype=np.uint8)
+        for xy in self.xy:
+            filled = cv2.fillPoly(filled, pts=[np.asarray(xy).astype(np.int32)], color=1)
+        mask: np.ndarray = np.zeros(image_shape, dtype=dtype)
+        mask[filled > 0] = value
+        return mask
 
     def as_str(self) -> str:
         """Stringify bounding box."""
