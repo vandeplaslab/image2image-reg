@@ -19,7 +19,7 @@ def test_valis_enabled_with_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_valis_reg_raises_when_disabled(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.delenv(VALIS_ENV_VAR, raising=False)
-    with pytest.raises(RuntimeError, match=VALIS_ENV_VAR):
+    with pytest.raises(ImportError, match=VALIS_ENV_VAR):
         ValisReg(name="test", output_dir=tmp_path)
 
 

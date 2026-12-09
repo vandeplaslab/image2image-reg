@@ -35,6 +35,10 @@ def is_valis_enabled() -> bool:
     return os.environ.get(VALIS_ENV_VAR, "0") == "1"
 
 
+class ValisDisabledError(ImportError):
+    """Raised when Valis is used while disabled; an ImportError so callers that try each backend skip it."""
+
+
 class ValisReg(Workflow):
     """Registration using Valis."""
 
@@ -61,7 +65,7 @@ class ValisReg(Workflow):
         **_kwargs: ty.Any,
     ):
         if not is_valis_enabled():
-            raise RuntimeError(f"Valis support is disabled. Set {VALIS_ENV_VAR}=1 to enable it.")
+            raise ValisDisabledError(f"Valis support is disabled. Set {VALIS_ENV_VAR}=1 to enable it.")
         super().__init__(
             name=name,
             output_dir=output_dir,
