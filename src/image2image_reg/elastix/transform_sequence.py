@@ -72,6 +72,10 @@ def transform_points(
     return transformed_points
 
 
+# elastix keys that define the output (resampling) grid of a transform sequence
+_OUTPUT_GRID_KEYS = ("Size", "Spacing", "Origin", "Direction", "ResampleInterpolator")
+
+
 def compose_itk_transforms(transforms: ty.Iterable[sitk.Transform]) -> sitk.CompositeTransform:
     """Compose 2D ITK transforms into a single composite transform.
 
@@ -745,7 +749,16 @@ class TransformSequence(TransformMixin):
 
     def to_dict(self) -> list[dict]:
         """Export the transforms in composition order, so a flat list re-loads (`from_final`) to the same transform."""
-        return [transform.to_dict() for transform in self.transform_iterator()]
+        out = [dict(transform.to_dict()) for transform in self.transform_iterator()]
+        if out:
+            # a flat list takes its output grid from the last entry, while this sequence keeps it on the last stored
+            # transform (see `set_output_spacing`); these differ when the last registration has several maps. The grid
+            # keys do not change the transforms themselves (B-splines use their own Grid* keys).
+            grid = self.transforms[-1].elastix_transform
+            for key in _OUTPUT_GRID_KEYS:
+                if key in grid:
+                    out[-1][key] = list(grid[key])
+        return out
 
     def to_json(self, path: PathLike) -> Path:
         """Export the transformation sequence to a JSON file."""
