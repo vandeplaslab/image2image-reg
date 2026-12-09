@@ -2029,6 +2029,9 @@ class ElastixReg(Workflow):
                 raise ValueError("No channel names have been specified.")
             if len(channel_names) > wrapper.reader.n_channels:
                 raise ValueError("More channel names have been specified than there are channels.")
+            # names may be given for every channel of the image; the writer expects one per exported channel
+            if channel_ids and len(channel_names) != len(channel_ids):
+                channel_names = [channel_names[i] for i in channel_ids]
 
         # override as_uint8 if explicitly specified
         if isinstance(as_uint8_, bool):

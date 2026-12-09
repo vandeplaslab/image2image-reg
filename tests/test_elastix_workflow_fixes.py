@@ -392,3 +392,19 @@ def test_prepare_transform_without_loaded_transforms_raises_clear_error(tmp_path
     obj.add_registration_path("a", "b", transform=["rigid"])
     with pytest.raises(ValueError, match="No registration transforms for 'a'"):
         obj._prepare_transform("a")
+
+
+def test_write_image_with_full_channel_names_and_subset_of_ids(tmp_path):
+    """Export names given for every channel must be reduced to the exported channel ids before writing."""
+    path = tmp_path / "multi.tiff"
+    tifffile.imwrite(path, np.random.default_rng(0).integers(0, 255, (3, 64, 64), dtype=np.uint8))
+    obj = ElastixReg(name="test", output_dir=tmp_path, cache=True)
+    obj.add_modality("m", path, preprocessing=Preprocessing.basic())
+    obj.modalities["m"].export = Export(channel_ids=[0, 2], channel_names=["DAPI", "CD3", "CD8"])
+
+    output = obj._transform_write_image("m", None, obj.image_dir / "m")
+    with tifffile.TiffFile(output) as tif:
+        assert tif.series[0].shape[0] == 2
+        assert 'Name="DAPI"' in tif.ome_metadata
+        assert 'Name="CD8"' in tif.ome_metadata
+        assert 'Name="CD3"' not in tif.ome_metadata
