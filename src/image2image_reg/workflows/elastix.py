@@ -1585,7 +1585,7 @@ class ElastixReg(Workflow):
                         as_uint8,
                     ),
                 )
-            except KeyError:
+            except (KeyError, ValueError):
                 logger.exception(f"Could not find transformation data for {name}.")
         if to_write:
             if n_parallel > 1:
