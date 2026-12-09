@@ -724,7 +724,8 @@ class ElastixReg(Workflow):
             # check whether the source modality had any initial transforms
             initial_transforms_seq = _to_transform_sequence(source_wrapper.initial_transforms)
             # convert transformation data to transform sequence
-            transforms_seq = TransformSequence([Transform(t) for t in transforms], list(range(len(transforms))))
+            # all parameter maps of one elastix run share an index, so they are composed like elastix does
+            transforms_seq = TransformSequence([Transform(t) for t in transforms], [0] * len(transforms))
             self.original_size_transforms[target_wrapper.name] = target_wrapper.original_size_transform
         logger.info(f"Co-registration of {source_wrapper.name} to {target_wrapper.name} took {timer()}.")
         return transforms_seq, initial_transforms_seq

@@ -538,11 +538,12 @@ class TransformSequence(TransformMixin):
 
     def insert(self, other: TransformSequence) -> None:
         """Insert a transformation sequence before all the other transforms."""
-        n_in_other = len(other.transforms)
         existing_indices = self.transform_sequence_index
         existing_transforms = self.transforms
         self.transforms = other.transforms + existing_transforms
-        self._transform_sequence_index = list(range(n_in_other)) + [x + n_in_other for x in existing_indices]
+        other_indices = list(other.transform_sequence_index)
+        offset = max(other_indices) + 1 if other_indices else 0
+        self._transform_sequence_index = other_indices + [x + offset for x in existing_indices]
         self._update_transform_properties()
 
     def add_transforms(
@@ -628,11 +629,11 @@ class TransformSequence(TransformMixin):
             else:
                 composite_index = composite_index + list(in_seq_tform_idx)
 
-        # NOTE: `sorted` undoes the within-group reversal above, so transforms are always added in ascending
-        # (file) order, which matches sequences built in-session (one index per transform). Elastix (transformix)
-        # composes the parameter maps of a single registration the other way round (T1(T0(x))). The ascending order
-        # is kept on purpose so that existing projects keep producing identical output.
-        for transform_index in sorted(composite_index, reverse=reverse):
+        # Parameter maps of one registration share an index; elastix composes them as T1(T0(x)) and the ITK composite
+        # applies the last-added transform first, hence the within-group reversal.
+        if reverse:
+            composite_index = composite_index[::-1]
+        for transform_index in composite_index:
             yield transforms[transform_index]
 
     def _update_transform_properties(self) -> None:
@@ -743,11 +744,8 @@ class TransformSequence(TransformMixin):
         return cls(transforms, transform_sequence_index)
 
     def to_dict(self) -> list[dict]:
-        """Export the transformation sequence to a dictionary."""
-        out = []
-        for transform in self.transforms:
-            out.append(transform.to_dict())
-        return out
+        """Export the transforms in composition order, so a flat list re-loads (`from_final`) to the same transform."""
+        return [transform.to_dict() for transform in self.transform_iterator()]
 
     def to_json(self, path: PathLike) -> Path:
         """Export the transformation sequence to a JSON file."""
