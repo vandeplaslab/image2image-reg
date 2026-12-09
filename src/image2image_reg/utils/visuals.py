@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import typing as ty
 from contextlib import suppress
+from functools import lru_cache
 
 import colour
 import numpy as np
@@ -65,12 +67,17 @@ def _blend_colors(img: np.ndarray, colors: np.ndarray, scale_by: str):
     return blended_img
 
 
+@lru_cache(maxsize=1)
+def _compiled_blend_colors() -> ty.Callable[..., np.ndarray]:
+    """Compile `_blend_colors` once; numba is imported lazily as it is only needed here."""
+    import numba as nb
+
+    return nb.njit(fastmath=True, cache=True)(_blend_colors)  # type: ignore[no-any-return]
+
 
 def blend_colors(img: np.ndarray, colors: np.ndarray, scale_by: str) -> np.ndarray:
     """Color an image by blending (numba-compiled version of `_blend_colors`, see its docstring)."""
-    import numba as nb
-
-    return nb.njit(fastmath=True, cache=True)(_blend_colors)(img, colors, scale_by)
+    return _compiled_blend_colors()(img, colors, scale_by)
 
 
 def jzazbz_cmap(luminosity: float = 0.012, colorfulness: float = 0.02, max_h: float = 260) -> np.ndarray:

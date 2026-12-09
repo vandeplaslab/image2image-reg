@@ -173,3 +173,12 @@ def test_preprocess_mean_projection_returns_uint8():
 def test_make_new_name(src_name: str, ref_name: str | None, expected: str):
     """The reference name is only stripped when it is a whole token at the start/end of the source name."""
     assert make_new_name(src_name, ref_name) == expected
+
+
+def test_blend_colors_compiles_once_and_matches_python() -> None:
+    from image2image_reg.utils.visuals import _blend_colors, _compiled_blend_colors, blend_colors
+
+    img = np.random.default_rng(0).random((8, 8, 3))
+    colors = np.eye(3)
+    np.testing.assert_allclose(blend_colors(img, colors, "image"), _blend_colors(img, colors, "image"))
+    assert _compiled_blend_colors() is _compiled_blend_colors()
