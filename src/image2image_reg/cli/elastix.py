@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import typing as ty
-from contextlib import suppress
+from functools import partial
 from pathlib import Path
 
 import click
@@ -22,26 +22,37 @@ from image2image_reg.cli._common import (
     attach_points_,
     attach_shapes_,
     attach_to_,
+    auto_,
+    cache_,
     clip_,
     files_,
     fmt_,
     get_preprocessing,
     has_i2i,
     image_,
+    merge_,
+    merge_modality_,
     modality_multi_,
     modality_single_,
     n_parallel_,
+    normalize_write_attached,
+    open_in_viewer,
     original_size_,
     output_dir_,
     output_dir_current_,
     overwrite_,
     parallel_mode_,
     pixel_size_opt_,
+    preprocessing_,
     project_path_multi_,
     project_path_single_,
+    recursive_,
     remove_merged_,
     rename_,
+    run_per_project,
+    suffix_,
     viewer_,
+    write_,
     write_attached_,
     write_attached_images_,
     write_attached_points_,
@@ -52,7 +63,10 @@ from image2image_reg.cli._common import (
 )
 from image2image_reg.constants import DEFAULT_MAX_REGISTRATION_PIXELS
 from image2image_reg.elastix.registration_map import AVAILABLE_REGISTRATIONS
-from image2image_reg.enums import PreprocessingOptions, PreprocessingOptionsWithNone, WriterMode
+from image2image_reg.enums import PreprocessingOptionsWithNone, WriterMode
+
+if ty.TYPE_CHECKING:
+    from image2image_reg.workflows import ElastixReg, ValisReg
 
 final_ = click.option(
     "--final/--no_final",
@@ -100,9 +114,11 @@ def parse_max_registration_pixels(ctx: click.Context, param: click.Parameter, va
     return pixels
 
 
-def is_valis(project_dir: Path) -> bool:
-    """Check if project is a Valis project."""
-    return Path(project_dir).suffix in [".valis", ".i2valis"]
+def _load_project(path: PathLike, valis: bool = False) -> ElastixReg | ValisReg:
+    """Load an elastix (or valis) project."""
+    from image2image_reg.workflows import ElastixReg, ValisReg
+
+    return (ValisReg if valis else ElastixReg).from_path(path)
 
 
 @click.group("elastix", cls=GroupedGroup)
@@ -110,21 +126,8 @@ def elastix() -> None:
     """Elastix whole-slide image registration."""
 
 
-@click.option(
-    "--merge/--no_merge",
-    help="Merge modalities once co-registered.",
-    is_flag=True,
-    default=True,
-    show_default=True,
-)
-@click.option(
-    "--cache/--no_cache",
-    help="Cache pre-processed images to speed things up in case you must redo something.",
-    is_flag=True,
-    default=True,
-    show_default=True,
-)
-@modality_single_
+@merge_
+@cache_
 @click.option(
     "-n",
     "--name",
@@ -191,9 +194,7 @@ def about_cmd(project_dir: ty.Sequence[str]) -> None:
 
 def about_runner(project_dir: str, valis: bool = False) -> None:
     """Add images to the project."""
-    from image2image_reg.workflows import ElastixReg, ValisReg
-
-    obj = ElastixReg.from_path(project_dir) if not valis else ValisReg.from_path(project_dir)
+    obj = _load_project(project_dir, valis)
     obj.print_summary()
 
 
@@ -206,11 +207,8 @@ def validate_cmd(project_dir: ty.Sequence[str]) -> None:
 
 def validate_runner(paths: ty.Sequence[str], valis: bool = False) -> None:
     """Add images to the project."""
-    from image2image_reg.workflows import ElastixReg, ValisReg
-
     for project_dir in paths:
-        obj = ElastixReg.from_path(project_dir) if not valis else ValisReg.from_path(project_dir)
-        obj.validate()
+        _load_project(project_dir, valis).validate()
 
 
 @overwrite_
@@ -224,16 +222,7 @@ def validate_runner(paths: ty.Sequence[str], valis: bool = False) -> None:
     multiple=True,
     callback=cli_parse_paths_sort,
 )
-@click.option(
-    "-P",
-    "--preprocessing",
-    help="Kind of pre-processing that will be applied to the specified modality.",
-    type=click.Choice(PreprocessingOptions, case_sensitive=False),
-    default=["basic"],
-    show_default=True,
-    required=False,
-    multiple=True,
-)
+@preprocessing_
 @click.option(
     "-b",
     "--mask_bbox",
@@ -286,7 +275,6 @@ def add_modality_runner(
     reference: bool = False,
 ) -> None:
     """Add images to the project."""
-    from image2image_reg.workflows import ElastixReg, ValisReg
 
     def as_list(values: ty.Sequence | str | None) -> list:
         """Return command values as a mutable list."""
@@ -336,23 +324,25 @@ def add_modality_runner(
         Parameter("Masks", "-m/--mask", masks),
         Parameter("Mask bounding box", "-b/--mask_bbox", mask_bbox),
         Parameter("Pre-processing", "-P/--preprocessing", preprocessings),
-        Parameter("Method", "-M/--method", methods),
+        *([Parameter("Method", "-M/--method", methods)] if valis else []),
         Parameter("Affine", "-A/--affine", affines),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
-    obj = ElastixReg.from_path(project_dir) if not valis else ValisReg.from_path(project_dir)
+    obj = _load_project(project_dir, valis)
     obj.set_logger()
     for name, path, mask, preprocessing, affine, method in zip(
         names, paths, masks, preprocessings, affines, methods, strict=False
     ):
+        pre = get_preprocessing(preprocessing, affine, method=method if valis else None)
         obj.auto_add_modality(
             name,
             path,
-            preprocessing=get_preprocessing(preprocessing, affine, method=method if valis else None),
+            preprocessing=pre,
             mask=mask,
             mask_bbox=mask_bbox,
             overwrite=overwrite,
-            method=method,
+            # pass the resolved method (e.g. "auto" -> "MaxIntensityProjection") so it's not overwritten
+            method=pre.method if pre is not None else None,
         )
         if reference and hasattr(obj, "set_reference"):
             obj.set_reference(path=path)
@@ -395,7 +385,7 @@ def add_modality_runner(
 @click.option(
     "-T",
     "--through",
-    help="Source modality.",
+    help="Through modality.",
     type=click.STRING,
     show_default=True,
     required=False,
@@ -449,8 +439,8 @@ def add_path_runner(
         Parameter("Target", "-t/--target", target),
         Parameter("Through", "-T/--through", through),
         Parameter("Registration", "-R/--registration", registration),
-        Parameter("Source pre-processing", "-P/--source_preprocessing", source_preprocessing),
-        Parameter("Target pre-processing", "-S/--target_preprocessing", target_preprocessing),
+        Parameter("Source pre-processing", "-S/--source_preprocessing", source_preprocessing),
+        Parameter("Target pre-processing", "-P/--target_preprocessing", target_preprocessing),
     )
     obj = ElastixReg.from_path(project_dir)
     obj.set_logger()
@@ -482,9 +472,7 @@ def add_attachment_runner(
     valis: bool = False,
 ) -> None:
     """Add attachment modality."""
-    from image2image_reg.workflows import ElastixReg, ValisReg
-
-    if not isinstance(paths, list | tuple):
+    if not isinstance(names, list | tuple):
         names = [names]
     if not isinstance(paths, list | tuple):
         paths = [paths]
@@ -501,7 +489,7 @@ def add_attachment_runner(
         Parameter("Name", "-n/--name", names),
         Parameter("Image", "-i/--image", paths),
     )
-    obj = ElastixReg.from_path(project_dir) if not valis else ValisReg.from_path(project_dir)
+    obj = _load_project(project_dir, valis)
     obj.set_logger()
     for name, path in zip(names, paths, strict=False):
         obj.auto_add_attachment_images(attach_to, name, path)
@@ -534,8 +522,6 @@ def add_points_runner(
     valis: bool = False,
 ) -> None:
     """Add attachment modality."""
-    from image2image_reg.workflows import ElastixReg, ValisReg
-
     if not isinstance(paths, list | tuple):
         paths = [paths]
 
@@ -546,7 +532,7 @@ def add_points_runner(
         Parameter("Point Files", "-f/--file", paths),
         Parameter("Pixel size", "-s/--pixel_size", pixel_size),
     )
-    obj = ElastixReg.from_path(project_dir) if not valis else ValisReg.from_path(project_dir)
+    obj = _load_project(project_dir, valis)
     obj.set_logger()
     obj.add_attachment_points(attach_to, name, paths, pixel_size)
     obj.save()
@@ -578,8 +564,6 @@ def add_shape_runner(
     valis: bool = False,
 ) -> None:
     """Add attachment modality."""
-    from image2image_reg.workflows import ElastixReg, ValisReg
-
     if not isinstance(paths, list | tuple):
         paths = [paths]
 
@@ -590,29 +574,14 @@ def add_shape_runner(
         Parameter("Shape files", "-f/--file", paths),
         Parameter("Pixel size", "-s/--pixel_size", pixel_size),
     )
-    obj = ElastixReg.from_path(project_dir) if not valis else ValisReg.from_path(project_dir)
+    obj = _load_project(project_dir, valis)
     obj.set_logger()
-    obj.add_attachment_geojson(attach_to, name, paths)
+    obj.add_attachment_geojson(attach_to, name, paths, pixel_size)
     obj.save()
 
 
-@click.option(
-    "--auto",
-    help="Automatically add all modalities inside a project.",
-    is_flag=True,
-    default=None,
-    show_default=True,
-)
-@click.option(
-    "-m",
-    "--modality",
-    help="Name of the modality that should be merged.",
-    type=click.STRING,
-    show_default=True,
-    multiple=True,
-    required=False,
-    default=None,
-)
+@auto_
+@merge_modality_
 @modality_single_
 @project_path_multi_
 @elastix.command("add-merge", help_group="Project", aliases=["am"])
@@ -629,15 +598,13 @@ def add_merge_runner(
     valis: bool = False,
 ) -> None:
     """Add attachment modality."""
-    from image2image_reg.workflows import ElastixReg, ValisReg
-
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
         Parameter("Name", "-n/--name", name),
         Parameter("Modalities", "-m/--modality", modalities),
     )
     for project_dir in paths:
-        obj = ElastixReg.from_path(project_dir) if not valis else ValisReg.from_path(project_dir)
+        obj = _load_project(project_dir, valis)
         if auto:
             obj.auto_add_merge_modalities(name)
         else:
@@ -662,27 +629,20 @@ def preprocess_runner(
     overwrite: bool = False,
 ) -> None:
     """Register images."""
-    from mpire import WorkerPool
-
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Number of parallel actions", "-n/--n_parallel", n_parallel),
+        Parameter("Number of parallel actions", "-j/--n_parallel", n_parallel),
         Parameter("Parallel mode", "-P/--parallel_mode", parallel_mode),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
 
     with MeasureTimer() as timer:
-        if n_parallel > 1 and len(paths) > 1 and parallel_mode == "outer":
-            logger.trace(f"Running {n_parallel} actions in parallel.")
-            with WorkerPool(n_parallel) as pool:
-                args = [(path, n_parallel, overwrite) for path in paths]
-                for path in pool.imap(_preprocess, args):
-                    logger.info(f"Finished processing {path} in {timer(since_last=True)}")
-        else:
-            for path in paths:
-                _preprocess(path, n_parallel, overwrite)
-                logger.info(f"Finished processing {path} in {timer(since_last=True)}")
+        worker = partial(_preprocess, overwrite=overwrite)
+        failed = run_per_project(worker, paths, n_parallel, parallel_mode, "pre-process")
     logger.info(f"Finished pre-processing all projects in {timer()}.")
+    if failed:
+        return exit_with_error()
+    return None
 
 
 def _preprocess(path: PathLike, n_parallel: int, overwrite: bool = False) -> PathLike:
@@ -709,14 +669,7 @@ def _preprocess(path: PathLike, n_parallel: int, overwrite: bool = False) -> Pat
 @write_not_registered_
 @write_registered_
 @fmt_
-@click.option(
-    "-w/-W",
-    "--write/--no_write",
-    help="Write images to disk.",
-    is_flag=True,
-    default=True,
-    show_default=True,
-)
+@write_
 @click.option(
     "--histogram_match/--no_histogram_match",
     help="Match image histograms before co-registering - this might improve co-registration.",
@@ -802,9 +755,6 @@ def register_runner(
     native_resolution: bool = False,
 ) -> None:
     """Register images."""
-    from koyo.system import reraise_exception_if_debug
-    from mpire import WorkerPool
-
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
         Parameter("Max registration pixels", "--max_registration_pixels", max_registration_pixels),
@@ -821,76 +771,35 @@ def register_runner(
         Parameter("Write images in original size", "--original_size/--no_original_size", original_size),
         Parameter("Write native-resolution images", "--native_resolution/--no_native_resolution", native_resolution),
         Parameter("Write images as uint8", "--as_uint8/--no_as_uint8", as_uint8),
-        Parameter("Rename", "-rename/--no_rename", rename),
-        Parameter("Number of parallel actions", "-n/--n_parallel", n_parallel),
+        Parameter("Rename", "--rename/--no_rename", rename),
+        Parameter("Number of parallel actions", "-j/--n_parallel", n_parallel),
         Parameter("Open in viewer", "-V/--viewer", viewer),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
 
-    errors = []
+    worker = partial(
+        _register,
+        histogram_match=histogram_match,
+        max_registration_pixels=max_registration_pixels,
+        write_images=write_images,
+        fmt=fmt,
+        write_registered=write_registered,
+        write_not_registered=write_not_registered,
+        write_attached=write_attached,
+        write_merged=write_merged,
+        remove_merged=remove_merged,
+        original_size=original_size,
+        native_resolution=native_resolution,
+        as_uint8=as_uint8,
+        rename=rename,
+        clip=clip,
+        viewer=viewer,
+        overwrite=overwrite,
+    )
     with MeasureTimer() as timer:
-        if n_parallel > 1 and len(paths) > 1 and parallel_mode == "outer":
-            with WorkerPool(n_parallel) as pool:
-                for path in pool.imap(
-                    _register,
-                    [
-                        (
-                            path,
-                            histogram_match,
-                            max_registration_pixels,
-                            write_images,
-                            fmt,
-                            write_registered,
-                            write_not_registered,
-                            write_attached,
-                            write_merged,
-                            remove_merged,
-                            original_size,
-                            as_uint8,
-                            rename,
-                            clip,
-                            1,
-                            viewer,
-                            overwrite,
-                            native_resolution,
-                        )
-                        for path in paths
-                    ],
-                ):
-                    logger.info(f"Finished processing {path} in {timer(since_last=True)}")
-        else:
-            for path in paths:
-                try:
-                    _register(
-                        path,
-                        histogram_match,
-                        max_registration_pixels,
-                        write_images,
-                        fmt,
-                        write_registered=write_registered,
-                        write_not_registered=write_not_registered,
-                        write_attached=write_attached,
-                        write_merged=write_merged,
-                        remove_merged=remove_merged,
-                        original_size=original_size,
-                        native_resolution=native_resolution,
-                        as_uint8=as_uint8,
-                        rename=rename,
-                        clip=clip,
-                        n_parallel=n_parallel,
-                        viewer=viewer,
-                        overwrite=overwrite,
-                    )
-                    logger.info(f"Finished processing {path} in {timer(since_last=True)}")
-                except Exception as exc:
-                    logger.exception(f"Failed to process {path}.")
-                    errors.append(path)
-                    reraise_exception_if_debug(exc)
-            if errors:
-                errors = "\n- ".join(errors)
-                logger.error(f"Failed to register the following projects: {errors}")
+        failed = run_per_project(worker, paths, n_parallel, parallel_mode, "register")
     logger.info(f"Finished registering all projects in {timer()}.")
-    if errors:
+    if failed:
         return exit_with_error()
     return None
 
@@ -961,16 +870,14 @@ def preview_cmd(project_dir: ty.Sequence[str], pyramid: int, overwrite: bool = F
 
 def preview_runner(paths: ty.Sequence[str], pyramid: int, overwrite: bool = False, valis: bool = False) -> None:
     """Register images."""
-    from image2image_reg.workflows import ElastixReg, ValisReg
-
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Source directories", "-l/--pyramid", pyramid),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Pyramid level", "-l/--pyramid", pyramid),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
 
     for path in paths:
-        obj = (ElastixReg if not valis else ValisReg).from_path(path)
+        obj = _load_project(path, valis)
         obj.set_logger()
         obj.preview(pyramid, overwrite)
 
@@ -1066,19 +973,15 @@ def export_runner(
     native_resolution: bool = False,
 ) -> None:
     """Register images."""
-    from mpire import WorkerPool
-
     if not write_merged:
         remove_merged = False
-
-    if any(v is not None for v in [write_attached_images, write_attached_shapes, write_attached_points]):
-        write_attached = False
-    if write_attached:
-        write_attached_shapes = write_attached_points = write_attached_images = True
+    write_attached, write_attached_images, write_attached_shapes, write_attached_points = normalize_write_attached(
+        write_attached, write_attached_images, write_attached_shapes, write_attached_points
+    )
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Number of parallel actions", "-n/--n_parallel", n_parallel),
+        Parameter("Number of parallel actions", "-j/--n_parallel", n_parallel),
         Parameter("Output format", "-f/--fmt", fmt),
         Parameter("Write registered images", "--write_registered/--no_write_registered", write_registered),
         Parameter(
@@ -1086,80 +989,39 @@ def export_runner(
             "--write_not_registered/--no_write_not_registered",
             write_not_registered,
         ),
-        Parameter("Write not-registered images", "--write_attached/--no_write_attached", write_attached),
+        Parameter("Write attached images", "--write_attached/--no_write_attached", write_attached),
         Parameter("Write merged images", "--write_merged/--no_write_merged", write_merged),
         Parameter("Remove merged images", "--remove_merged/--no_remove_merged", remove_merged),
         Parameter("Write images in original size", "--original_size/--no_original_size", original_size),
         Parameter("Write native-resolution images", "--native_resolution/--no_native_resolution", native_resolution),
         Parameter("Write images as uint8", "--as_uint8/--no_as_uint8", as_uint8),
-        Parameter("Rename", "-rename/--no_rename", rename),
-        Parameter("Overwrite", "-W/--overwrite", overwrite),
+        Parameter("Rename", "--rename/--no_rename", rename),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
 
-    errors = []
+    worker = partial(
+        _export_succeeded,
+        fmt=fmt,
+        write_registered=write_registered,
+        write_not_registered=write_not_registered,
+        write_attached_images=write_attached_images,
+        write_attached_shapes=write_attached_shapes,
+        write_attached_points=write_attached_points,
+        write_merged=write_merged,
+        remove_merged=remove_merged,
+        original_size=original_size,
+        native_resolution=native_resolution,
+        as_uint8=as_uint8,
+        rename=rename,
+        clip=clip,
+        final=final,
+        viewer=viewer,
+        overwrite=overwrite,
+    )
     with MeasureTimer() as timer:
-        if n_parallel > 1 and len(paths) > 1 and parallel_mode == "outer":
-            with WorkerPool(n_parallel) as pool:
-                for path, success in pool.imap(
-                    _export,
-                    [
-                        (
-                            path,
-                            fmt,
-                            write_registered,
-                            write_not_registered,
-                            write_attached_images,
-                            write_attached_shapes,
-                            write_attached_points,
-                            write_merged,
-                            remove_merged,
-                            original_size,
-                            as_uint8,
-                            rename,
-                            clip,
-                            final,
-                            1,
-                            viewer,
-                            overwrite,
-                            native_resolution,
-                        )
-                        for path in paths
-                    ],
-                ):
-                    log_func = logger.info if success else logger.error
-                    log_func(f"Finished processing {path} in {timer(since_last=True)}")
-                    if not success:
-                        errors.append(path)
-        else:
-            for path in paths:
-                path, success = _export(
-                    path,
-                    fmt,
-                    write_registered,
-                    write_not_registered,
-                    write_attached_images,
-                    write_attached_shapes,
-                    write_attached_points,
-                    write_merged,
-                    remove_merged,
-                    original_size=original_size,
-                    native_resolution=native_resolution,
-                    as_uint8=as_uint8,
-                    rename=rename,
-                    clip=clip,
-                    final=final,
-                    n_parallel=n_parallel,
-                    viewer=viewer,
-                    overwrite=overwrite,
-                )
-                log_func = logger.info if success else logger.error
-                log_func(f"Finished processing {path} in {timer(since_last=True)}")
-                if not success:
-                    errors.append(path)
+        failed = run_per_project(worker, paths, n_parallel, parallel_mode, "export")
     logger.info(f"Finished exporting all projects in {timer()}.")
-    if errors:
-        errors = "\n- ".join(errors)
-        logger.error(f"Failed to export the following projects:\n{errors}")
+    if failed:
         return exit_with_error()
     return None
 
@@ -1189,7 +1051,7 @@ def _export(
     try:
         obj = ElastixReg.from_path(path)
         obj.set_logger()
-        if not obj.is_registered:
+        if obj.registration_pending:
             obj.check_registration()
             warning_msg(f"Project {obj.name} is not registered.")
             return path, False
@@ -1215,13 +1077,21 @@ def _export(
                 write_registered=write_registered,
                 write_not_registered=write_not_registered,
                 write_attached=write_attached_images,
+                to_original_size=original_size,
             )
         if has_i2i and viewer:
             open_in_viewer(obj.project_dir)
         return path, True
-    except ValueError:
-        logger.exception(f"Failed to export {path}.")
+    except Exception as exc:
+        from koyo.system import reraise_exception_if_debug
+
+        reraise_exception_if_debug(exc, f"Failed to export {path}.")
         return path, False
+
+
+def _export_succeeded(path: PathLike, **kwargs: ty.Any) -> bool:
+    """Run `_export` and return only whether it succeeded (`run_per_project` worker)."""
+    return _export(path, **kwargs)[1]
 
 
 @write_attached_
@@ -1236,10 +1106,9 @@ def final_cmd(
     write_registered: bool = True,
     write_not_registered: bool = True,
     write_attached: bool = True,
-    gzip: bool = True,
 ) -> None:
     """Export final transformations."""
-    final_runner(project_dir, original_size, write_registered, write_not_registered, write_attached, gzip=gzip)
+    final_runner(project_dir, original_size, write_registered, write_not_registered, write_attached)
 
 
 def final_runner(
@@ -1255,7 +1124,7 @@ def final_runner(
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Original size", "-o/--original_size/-O/--no_original_size", original_size),
+        Parameter("Original size", "-o/--original_size/-x/--no_original_size", original_size),
         Parameter("Write registered", "--write_registered/--no_write_registered", write_registered),
         Parameter("Write not-registered", "--write_not_registered/--no_write_not_registered", write_not_registered),
         Parameter("Write attached", "--write_attached/--no_write_attached", write_attached),
@@ -1272,20 +1141,12 @@ def final_runner(
             write_registered=write_registered,
             write_not_registered=write_not_registered,
             write_attached=write_attached,
+            to_original_size=original_size,
             gzip=gzip,
         )
 
 
-@click.option(
-    "-S",
-    "--suffix",
-    help="Suffix appended to the filename.",
-    type=click.STRING,
-    show_default=True,
-    default="_transformed",
-    multiple=False,
-    required=True,
-)
+@suffix_
 @click.option(
     "-i/-I",
     "--inverse/--no_inverse",
@@ -1430,16 +1291,16 @@ def clear_runner(
     from image2image_reg.workflows import ElastixReg
 
     if all_:
-        cache = image = transformations = progress = True
+        cache = image = transformations = final = progress = overlap = True
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Don't clear cache", "--cache", cache),
-        Parameter("Don't clear images", "--image", image),
-        Parameter("Don't clear transformations", "--transformations", transformations),
-        Parameter("Don't clear final transformations", "--final", final),
-        Parameter("Don't clear progress", "--progress", progress),
-        Parameter("Don't clear overlap", "--overlap", overlap),
+        Parameter("Clear cache", "--cache", cache),
+        Parameter("Clear images", "--image", image),
+        Parameter("Clear transformations", "--transformations", transformations),
+        Parameter("Clear final transformations", "--final", final),
+        Parameter("Clear progress", "--progress", progress),
+        Parameter("Clear overlap", "--overlap", overlap),
     )
 
     with MeasureTimer() as timer:
@@ -1458,14 +1319,7 @@ def clear_runner(
     logger.info(f"Finished clearing all projects in {timer()}.")
 
 
-@click.option(
-    "-R",
-    "--recursive",
-    help="Recursively search for paths.",
-    is_flag=True,
-    default=False,
-    show_default=True,
-)
+@recursive_
 @click.option(
     "-s",
     "--source_dir",
@@ -1493,28 +1347,17 @@ def update_runner(
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
-        Parameter("Source directories", "--source_dirs", source_dirs),
+        Parameter("Source directories", "-s/--source_dir", source_dirs),
         Parameter("Recursive", "-R/--recursive", recursive),
     )
 
     for path in paths:
         klass = ElastixReg if not valis else ValisReg
         klass.update_paths(path, source_dirs, recursive=recursive)
-        with suppress(ValueError):
+        try:
             obj = klass.from_path(path)
             obj.set_logger()
             obj.validate(allow_not_registered=True, require_paths=True)
+        except ValueError:
+            logger.exception(f"Failed to validate {path} after updating paths.")
 
-
-def open_in_viewer(project_dir: PathLike) -> None:
-    """Open registered images in i2i-viewer."""
-    if not has_i2i:
-        warning_msg("image2image is not installed. Cannot open viewer.")
-        return
-    from image2image.main import run
-
-    image_dir = Path(project_dir) / "Images"
-    if not image_dir.exists() and len(list(image_dir.glob("*.ome.iff"))) == 0:
-        warning_msg(f"No images found in {image_dir}. Cannot open viewer.")
-        return
-    run(tool="viewer", image_dir=image_dir)

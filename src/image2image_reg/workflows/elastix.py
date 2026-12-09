@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 import typing as ty
 from contextlib import suppress
@@ -43,6 +44,9 @@ if ty.TYPE_CHECKING:
 # override certain parameters
 CONFIG.init_pyramid = False
 CONFIG.only_last_pyramid = False
+
+# formats that `ElastixReg.write` can actually produce
+SUPPORTED_WRITE_FORMATS: tuple[WriterMode, ...] = ("ome-tiff", "ome-tiff-by-plane")
 
 
 class ElastixReg(Workflow):
@@ -86,6 +90,8 @@ class ElastixReg(Workflow):
         self.transform_path_map: dict[str, list[SourceTargetPair]] = {}
         self.original_size_transforms: dict[str, list[dict]] = {}
         self.transformations: dict[str, dict] = {}
+        # (old, new) modality renames that still have to be applied to files on disk (done by `save`)
+        self._pending_renames: list[tuple[str, str]] = []
 
         # cache where we will store temporary data
         self.preprocessed_cache: dict[str, dict] = {
@@ -119,8 +125,13 @@ class ElastixReg(Workflow):
 
     @property
     def is_registered(self) -> bool:
-        """Check if the project has been registered."""
-        return all(reg_edge["registered"] for reg_edge in self.registration_nodes)
+        """Check if the project has registration paths and all of them have been registered."""
+        return bool(self.registration_nodes) and not self.registration_pending
+
+    @property
+    def registration_pending(self) -> bool:
+        """Check if any registration path still has to be registered (False when there are no paths)."""
+        return not all(reg_edge.get("registered") for reg_edge in self.registration_nodes)
 
     def check_registration(self) -> None:
         """Check if all registration paths have been registered."""
@@ -132,44 +143,23 @@ class ElastixReg(Workflow):
                 )
 
     @classmethod
-    def from_path(
-        cls,
-        path: PathLike,
-        on_error: OnError = "raise",
-        quick: bool = False,
-    ) -> ElastixReg:
-        """Initialize based on the project path."""
-        path = Path(path)
-        if not path.exists():
-            raise ValueError(f"Path does not exist ({path}).")
-        if path.is_file() and path.name in [cls.CONFIG_NAME, cls.REGISTERED_CONFIG_NAME]:
-            path = path.parent
-        if not path.is_dir():
-            raise ValueError("Path is not a directory.")
-        config_path = path / cls.CONFIG_NAME
-        if not path.suffix == ".wsireg" and not config_path.exists():
-            raise ValueError("Path is not a valid ElastiX project.")
+    def _update_config_on_load(cls, config: dict, path: Path) -> dict:
+        """Fill in missing or legacy keys of a configuration read by `from_path`."""
+        config = super()._update_config_on_load(config, path)
+        if "pairwise" not in config:
+            config["pairwise"] = False
+        if "attachment_geojsons" in config:
+            config["attachment_shapes"] = config.pop("attachment_geojsons")
+        return config
 
-        with MeasureTimer() as timer:
-            config: dict | ElastixRegConfig | None = None
-            if config_path.exists():
-                config = read_json_data(config_path)
-            if config and "name" not in config:
-                config["name"] = path.stem
-            if config and "pairwise" not in config:
-                config["pairwise"] = False
-            if config and "attachment_geojsons" in config:
-                config["attachment_shapes"] = config.pop("attachment_geojsons")
-            if config is None:
-                config = {}
-
-            obj = cls(project_dir=path, **config)
-            if config_path.exists():
-                obj.load_from_i2reg(on_error=on_error, quick=quick)
-            elif list(obj.project_dir.glob("*.yaml")):
-                obj.load_from_wsireg()
-        logger.trace(f"Restored from config in {timer()}")
-        return obj
+    def _load_project(
+        self, has_config: bool, on_error: OnError = "raise", quick: bool = False, **kwargs: ty.Any
+    ) -> None:
+        """Restore project state from the i2reg config or, if absent, from a WsiReg YAML file."""
+        if has_config:
+            self.load_from_i2reg(on_error=on_error, quick=quick)
+        elif list(self.project_dir.glob("*.yaml")):
+            self.load_from_wsireg()
 
     def load_preprocessed_cache(self) -> None:
         """Load cache of sizes and shapes."""
@@ -186,17 +176,9 @@ class ElastixReg(Workflow):
         """Print summary about the project."""
         elbow, pipe, tee, blank = "└──", "│  ", "├──", "   "
 
-        func(f"Project name: {self.name}")
-        func(f"Project directory: {self.project_dir}")
-        func(f"Merging images: {self.merge_images}")
+        self._print_summary_header(func)
         func(f"Pairwise registration: {self.pairwise}")
-        # func information about the specified modalities
-        func(f"Number of modalities: {len(self.modalities)}")
-        n = len(self.modalities) - 1
-        for i, modality in enumerate(self.modalities.values()):
-            func(f" {elbow if i == n else tee}{modality.name} ({modality.path})")
-            func(f" {pipe if i != n else blank}{tee}Preprocessing: {modality.preprocessing is not None}")
-            func(f" {pipe if i != n else blank}{elbow}Export: {modality.export}")
+        self._print_summary_modalities(func)
 
         # func information about registration paths
         func(f"Number of registration paths: {len(self.registration_paths)}")
@@ -219,38 +201,7 @@ class ElastixReg(Workflow):
             func(f" {insert}{tee}Source preprocessing: {edge['source_preprocessing']}")
             func(f" {insert}{elbow}Target preprocessing: {edge['target_preprocessing']}")
 
-        # func information about attachment images
-        func(f"Number of attachment images: {len(self.attachment_images)}")
-        n = len(self.attachment_images) - 1
-        for i, (name, attach_to) in enumerate(self.attachment_images.items()):
-            func(f" {elbow if i == n else tee}{name} ({attach_to})")
-        # func information about attachment shapes
-        func(f"Number of attachment shapes: {len(self.attachment_shapes)}")
-        n = len(self.attachment_shapes) - 1
-        for i, (name, shape_dict) in enumerate(self.attachment_shapes.items()):
-            func(f" {elbow if i == n else tee}{name}")
-            func(f" {pipe if i != n else blank}{tee}Attached to: {shape_dict['attach_to']}")
-            func(f" {pipe if i != n else blank}{tee}Pixel size: {shape_dict['pixel_size']}")
-            nn = len(shape_dict["files"]) - 1
-            for j, file in enumerate(shape_dict["files"]):
-                func(f" {pipe if i != n else blank}{tee if j != nn else elbow}File: {file}")
-
-        # func information about attachment shapes
-        func(f"Number of attachment points: {len(self.attachment_points)}")
-        n = len(self.attachment_points) - 1
-        for i, (name, shape_dict) in enumerate(self.attachment_points.items()):
-            func(f" {elbow if i == n else tee}{name}")
-            func(f" {pipe if i != n else blank}{tee}Attached to: {shape_dict['attach_to']}")
-            func(f" {pipe if i != n else blank}{tee}Pixel size: {shape_dict['pixel_size']}")
-            nn = len(shape_dict["files"]) - 1
-            for j, file in enumerate(shape_dict["files"]):
-                func(f" {pipe if i != n else blank}{tee if j != nn else elbow}File: {file}")
-
-        # func information about merge modalities
-        func(f"Number of merge modalities: {len(self.merge_modalities)}")
-        n = len(self.merge_modalities) - 1
-        for i, (name, merge_modalities) in enumerate(self.merge_modalities.items()):
-            func(f" {elbow if i == n else tee}{name} ({merge_modalities})")
+        self._print_summary_attachments_and_merge(func)
 
     def _is_reference(self, modality: Modality) -> bool:
         """Check whether modality is reference, which doesn't have to be registered."""
@@ -281,23 +232,8 @@ class ElastixReg(Workflow):
                 and not self._is_reference(modality)
             ):
                 errors.append(f"❌ Modality '{name}' has been defined but isn't being registered.")
-
-        # check whether all registration paths exist
-        for source, targets in self.registration_paths.items():
-            if source not in self.modalities:
-                errors.append(f"❌ Source modality '{source}' does not exist.")
-            for target in targets:
-                if target not in self.modalities:
-                    errors.append(f"❌ Target modality '{target}' does not exist.")
-                if source == target:
-                    errors.append("❌ Source and target modalities cannot be the same.")
-
-        # check through modalities
-        for targets in self.registration_paths.values():
-            if len(targets) == 2:
-                modality = self.get_modality(name=targets[0])
-                if modality is not None and not self._is_being_registered(modality, check_target=False):
-                    errors.append(f"❌ Through modality '{targets[0]}' has been defined but isn't being registered.")
+        errors.extend(self._check_registration_paths_exist())
+        errors.extend(self._check_through_modalities())
 
         # log errors
         if log and errors:
@@ -307,20 +243,33 @@ class ElastixReg(Workflow):
             logger.success("✅ Project paths are valid.")
         return len(errors) == 0, errors
 
+    def _check_registration_paths_exist(self) -> list[str]:
+        """Return errors for registration paths that reference unknown modalities or register onto themselves."""
+        errors = []
+        for source, targets in self.registration_paths.items():
+            if source not in self.modalities:
+                errors.append(f"❌ Source modality '{source}' does not exist.")
+            for target in targets:
+                if target not in self.modalities:
+                    errors.append(f"❌ Target modality '{target}' does not exist.")
+                if source == target:
+                    errors.append("❌ Source and target modalities cannot be the same.")
+        return errors
+
+    def _check_through_modalities(self) -> list[str]:
+        """Return errors for 'through' modalities that are not registered themselves."""
+        errors = []
+        for targets in self.registration_paths.values():
+            if len(targets) == 2:
+                modality = self.get_modality(name=targets[0])
+                if modality is not None and not self._is_being_registered(modality, check_target=False):
+                    errors.append(f"❌ Through modality '{targets[0]}' has been defined but isn't being registered.")
+        return errors
+
     def validate(self, allow_not_registered: bool = True, require_paths: bool = False) -> tuple[bool, list[str]]:
         """Perform several checks on the project."""
         # check whether the paths are still where they were set up
-        errors = []
-        if not self.modalities:
-            errors.append("❌ No modalities have been added.")
-            logger.error(errors[-1])
-        # check if the paths exist
-        for modality in self.modalities.values():
-            if isinstance(modality.path, (str, Path)) and not Path(modality.path).exists():
-                errors.append(f"❌ Modality '{modality.name}' path '{modality.path}' does not exist.")
-                logger.error(errors[-1])
-            else:
-                logger.success(f"✅ Modality '{modality.name}' exist.")
+        errors = self._validate_modality_paths()
 
         # check whether all modalities exist
         for edge in self.registration_nodes:
@@ -341,17 +290,9 @@ class ElastixReg(Workflow):
             logger.error(errors[-1])
 
         # check whether all registration paths exist
-        for source, targets in self.registration_paths.items():
-            if source not in self.modalities:
-                errors.append(f"❌ Source modality '{source}' does not exist.")
-                logger.error(errors[-1])
-            for target in targets:
-                if target not in self.modalities:
-                    errors.append(f"❌ Target modality '{target}' does not exist.")
-                    logger.error(errors[-1])
-                if source == target:
-                    errors.append("❌ Source and target modalities cannot be the same.")
-                    logger.error(errors[-1])
+        for error in self._check_registration_paths_exist():
+            errors.append(error)
+            logger.error(error)
 
         # check whether all modalities have been registered
         if not allow_not_registered:
@@ -369,34 +310,23 @@ class ElastixReg(Workflow):
                     )
 
             # check through modalities
-            for targets in self.registration_paths.values():
-                if len(targets) == 2:
-                    modality = self.get_modality(name=targets[0])
-                    if modality is not None and not self._is_being_registered(modality, check_target=False):
-                        errors.append(
-                            f"❌ Through modality '{targets[0]}' has been defined but isn't being registered.",
-                        )
-
-        is_valid = not errors
-        if not is_valid:
-            errors.append("❌ Project configuration is invalid.")
-            logger.error(errors[-1])
-        else:
-            logger.success("✅ Project configuration is valid.")
-        return is_valid, errors
+            errors.extend(self._check_through_modalities())
+        return self._finalize_validation(errors)
 
     def load_from_i2reg(self, on_error: OnError = "raise", quick: bool = False) -> None:
         """Load data from image2image-reg project file."""
-        config: ElastixRegConfig = read_json_data(self.project_dir / self.CONFIG_NAME)
+        config: ElastixRegConfig = self._update_config_on_load(
+            read_json_data(self.project_dir / self.CONFIG_NAME), self.project_dir
+        )
         name = config.get("name")
         if name != self.project_dir.stem:
             name = self.project_dir.stem
             logger.trace(f"Name in config does not match directory name. Using '{name}' instead.")
         # restore parameters
         self.name = name
-        self.cache_images = config["cache_images"]
+        self.cache_images = config.get("cache_images", self.cache_images)
         self.pairwise = config["pairwise"]
-        self.merge_images = config["merge"]
+        self.merge_images = config.get("merge", self.merge_images)
 
         # add modality information
         with MeasureTimer() as timer:
@@ -428,6 +358,9 @@ class ElastixReg(Workflow):
                 transformations = {}
                 for registered_edge in registered_config["registration_graph_edges"]:
                     source = registered_edge["modalities"]["source"]
+                    if source not in self.registration_paths:
+                        logger.warning(f"Could not find registration path for '{source}'.")
+                        continue
                     target = self.registration_paths[source][-1]
                     transforms_seq = self._load_registered_transform(
                         registered_edge,
@@ -490,11 +423,7 @@ class ElastixReg(Workflow):
             )
             source_wrapper.initial_transforms = source_wrapper.load_initial_transform(source_modality, self.cache_dir)
 
-            initial_transforms_seq = None
-            if source_wrapper.initial_transforms:
-                initial_transforms_ = [Transform(t) for t in source_wrapper.initial_transforms]
-                initial_transforms_index = [idx for idx, _ in enumerate(initial_transforms_)]
-                initial_transforms_seq = TransformSequence(initial_transforms_, initial_transforms_index)
+            initial_transforms_seq = _to_transform_sequence(source_wrapper.initial_transforms)
 
             transforms_partial_seq, transforms_full_seq = TransformSequence.read_partial_and_full(
                 self.transformations_dir / transform_tag,
@@ -521,7 +450,7 @@ class ElastixReg(Workflow):
             if edge_["modalities"]["source"] == edge["modalities"]["source"]:
                 if edge_["modalities"]["target"] == edge["modalities"]["target"]:
                     return index, edge_
-        return None
+        return None, None
 
     def load_from_wsireg(self) -> None:
         """Load data from WsiReg YAML project file."""
@@ -546,6 +475,87 @@ class ElastixReg(Workflow):
         self.registration_paths = registration_paths
         self._create_transformation_paths(self.registration_paths)
 
+        # re-key per-modality caches
+        for data in (self.transformations, self.original_size_transforms, *self.preprocessed_cache.values()):
+            if old_name in data:
+                data[new_name] = data.pop(old_name)
+        # rename the modality inside transformation keys, keeping their order (it defines the composition order)
+        mapping = {old_name: new_name}
+        for source, transforms in self.transformations.items():
+            self.transformations[source] = {_rename_transform_key(k, mapping): v for k, v in transforms.items()}
+        for edge in self.registration_nodes:
+            if edge.get("transform_tag"):
+                edge["transform_tag"] = (
+                    f"{edge['modalities']['source']}_to_{edge['modalities']['target']}_transformations.json"
+                )
+        # cache, transformation files and the registered config are renamed on the next `save()`
+        self._pending_renames.append((old_name, new_name))
+
+    def save(self, registered: bool = False, auto: bool = False, **kwargs: ty.Any) -> Path:
+        """Save configuration to file and rename files of renamed modalities on disk."""
+        path = super().save(registered=registered, auto=auto, **kwargs)
+        if not auto:
+            self._rename_files_on_disk(update_registered_config=not registered)
+        return path
+
+    def _rename_files_on_disk(self, update_registered_config: bool) -> None:
+        """Apply pending modality renames to the cache, transformation files and the registered config."""
+        mapping = _compose_renames(self._pending_renames)
+        self._pending_renames = []
+        if not mapping or not self.project_dir.exists():
+            return
+        current_to_original = {current: original for original, current in mapping.items()}
+        moves: list[tuple[Path, Path]] = []
+        # cache files: `<name>_hash=...` and `<name>-regpx=<n>_hash=...`
+        for path in self.cache_dir.iterdir():
+            for original, current in mapping.items():
+                match = re.match(rf"{re.escape(original)}((?:-regpx=\d+)?_hash=.+)$", path.name)
+                if match:
+                    moves.append((path, path.with_name(current + match.group(1))))
+                    break
+        # transformation files: `[<project>-]<source>_to_<target>_transformations.json`
+        transformation_files = []
+        attached = [name for name, attach_to in self.attachment_images.items() if attach_to in self.registration_paths]
+        sources = [*self.registration_paths, *attached]
+        for source in sources:
+            target = self.registration_paths[self.attachment_images.get(source, source)][-1]
+            old_source, old_target = current_to_original.get(source, source), current_to_original.get(target, target)
+            for prefix in ("", f"{self.name}-"):
+                old = self.transformations_dir / f"{prefix}{old_source}_to_{old_target}_transformations.json"
+                new = self.transformations_dir / f"{prefix}{source}_to_{target}_transformations.json"
+                if old != new and old.exists():
+                    moves.append((old, new))
+                transformation_files.append(new)
+        _move_files(moves)
+        for path in transformation_files:
+            if path.exists():
+                data = read_json_data(path)
+                renamed = {_rename_transform_key(k, mapping): v for k, v in data.items()}
+                if list(renamed) != list(data):
+                    write_json_data(path, renamed)
+
+        path = self.project_dir / self.REGISTERED_CONFIG_NAME
+        if update_registered_config and path.exists():
+            registered_config = read_json_data(path)
+            config = self._get_config(registered=False)
+            for edge in registered_config.get("registration_graph_edges") or []:
+                for key in ("source", "target"):
+                    edge["modalities"][key] = mapping.get(edge["modalities"][key], edge["modalities"][key])
+                if edge.get("transform_tag"):
+                    edge["transform_tag"] = (
+                        f"{edge['modalities']['source']}_to_{edge['modalities']['target']}_transformations.json"
+                    )
+            config["registration_graph_edges"] = registered_config.get("registration_graph_edges")
+            for key in (
+                "original_size_transforms",
+                "registration_image_spacing",
+                "registration_image_sizes",
+                "registration_pixel_cap_factors",
+            ):
+                values = registered_config.get(key)
+                config[key] = {mapping.get(k, k): v for k, v in values.items()} if values else values
+            self.write_config(path, config)
+
     @property
     def n_registrations(self) -> int:
         """Number of registrations to be performed."""
@@ -560,13 +570,14 @@ class ElastixReg(Workflow):
         self,
         source: str,
         target: str,
-        transform: str | ty.Iterable[str],
+        transform: str | Path | ty.Iterable[str | Path],
         through: str | None = None,
         preprocessing: dict | None = None,
     ) -> None:
         """Add a registration path between modalities.
 
-        You can define registration from source to target or from source through 'through' to target.
+        You can define registration from source to target or from source through 'through' to target. Each
+        transform is either a `Registration` preset name or a path to an existing elastix parameter file.
         """
         if source not in self.modalities:
             raise ValueError(f"Source modality '{source}' does not exist.")
@@ -587,8 +598,25 @@ class ElastixReg(Workflow):
             if "source" not in preprocessing:
                 raise ValueError("Preprocessing must contain source key.")
         # make sure  that registration methods are valid
+        if isinstance(transform, (str, Path)):
+            transform = [transform]
+        validated = []
         for transform_ in transform:
-            Registration.from_name(transform_)
+            # store enum members by name; a member is a dict and would be saved as the full parameter map
+            if isinstance(transform_, Registration):
+                transform_ = transform_.name
+            try:
+                Registration.from_name(transform_)
+            except (ValueError, TypeError):
+                # custom elastix parameter files are stored as absolute paths so that the project config reloads
+                if not (isinstance(transform_, (str, Path)) and Path(transform_).is_file()):
+                    raise ValueError(
+                        f"Unrecognized registration method ({transform_}), please specify one of"
+                        f" {[i.name for i in Registration]} or a path to an elastix parameter file.",
+                    ) from None
+                transform_ = str(Path(transform_).absolute())
+            validated.append(transform_)
+        transform = validated
 
         # check whether the (source, target) pair already exists
         if self.has_registration_path(source, target, through):
@@ -666,15 +694,6 @@ class ElastixReg(Workflow):
         # validate transform
         if isinstance(transform, str):
             transform = [transform]
-        # if isinstance(transform, str):
-        #     transform = [Registration.from_name(transform)]
-        # elif isinstance(transform, Registration):
-        #     transform = [transform]
-        # elif isinstance(transform, list) and all(isinstance(t, str) for t in transform):
-        #     transform = [Registration.from_name(tr) for tr in transform]
-
-        if not isinstance(transform, list) and all(isinstance(t, Registration) for t in transform):
-            raise ValueError("Transform must be a Transform object or a list of Transform objects.")
 
         # create graph edges
         self.registration_nodes.append(
@@ -760,29 +779,6 @@ class ElastixReg(Workflow):
             )
         return wrapper
 
-    @staticmethod
-    def __preprocess_image(
-        cache_dir: Path,
-        cache_images: bool,
-        modality: Modality,
-        preprocessing: Preprocessing | None = None,
-        max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
-    ) -> ImageWrapper:
-        """Pre-process image."""
-        from image2image_reg.wrapper import ImageWrapper, registration_cache_extra
-
-        wrapper = ImageWrapper(modality, preprocessing)
-        cache_extra = registration_cache_extra(max_registration_pixels)
-        cached = wrapper.check_cache(cache_dir, cache_images, extra=cache_extra)
-        if not cached:
-            wrapper.preprocess(max_registration_pixels=max_registration_pixels)
-            wrapper.save_cache(cache_dir, cache_images, extra=cache_extra)
-        else:
-            wrapper.load_cache(cache_dir, cache_images, extra=cache_extra)
-        if wrapper.image is None:
-            raise ValueError(f"The '{modality.name}' image has not been pre-processed.")
-        return wrapper
-
     def _coregister_images(
         self,
         source_wrapper: ImageWrapper,
@@ -815,14 +811,10 @@ class ElastixReg(Workflow):
             # convert transformation to something readable
             transforms = [sitk_pmap_to_dict(tf) for tf in transform]
             # check whether the source modality had any initial transforms
-            initial_transforms = source_wrapper.initial_transforms
-            initial_transforms_seq = None
-            if initial_transforms:
-                initial_transforms_ = [Transform(t) for t in initial_transforms]
-                initial_transforms_index = [idx for idx, _ in enumerate(initial_transforms_)]
-                initial_transforms_seq = TransformSequence(initial_transforms_, initial_transforms_index)
+            initial_transforms_seq = _to_transform_sequence(source_wrapper.initial_transforms)
             # convert transformation data to transform sequence
-            transforms_seq = TransformSequence([Transform(t) for t in transforms], list(range(len(transforms))))
+            # all parameter maps of one elastix run share an index, so they are composed like elastix does
+            transforms_seq = TransformSequence([Transform(t) for t in transforms], [0] * len(transforms))
             self.original_size_transforms[target_wrapper.name] = target_wrapper.original_size_transform
         logger.info(f"Co-registration of {source_wrapper.name} to {target_wrapper.name} took {timer()}.")
         return transforms_seq, initial_transforms_seq
@@ -903,6 +895,7 @@ class ElastixReg(Workflow):
         for source in to_remove_paths:
             self.registration_paths.pop(source)
             logger.warning(f"Removed registration path from {source}.")
+        self._create_transformation_paths(self.registration_paths)
 
     def preprocess(
         self,
@@ -916,13 +909,6 @@ class ElastixReg(Workflow):
         self.set_logger()
 
         with MeasureTimer() as timer:
-            # to_preprocess = []
-            # for modality in self.modalities.values():
-            #     to_preprocess.append(modality.name)
-            #
-            # if n_parallel and len(to_preprocess) > 1:
-            #     with WorkerPool(n_jobs=n_parallel, use_dill=True) as pool:
-            #         pool.imap_unordered(self._preprocess_image, to_preprocess)
             for modality in tqdm(self.modalities.values(), desc="Pre-processing images"):
                 if not self._is_being_registered(modality):
                     logger.trace(f"Skipping pre-processing for {modality.name} as it's not being registered.")
@@ -949,14 +935,14 @@ class ElastixReg(Workflow):
         """Co-register images, optionally limiting coarse levels for small inputs."""
         # TODO: add multi-core support
         self.set_logger()
+        # check whether registration nodes have been specified
+        if not self.registration_nodes:
+            raise ValueError("No registration paths have been defined.")
         if self.is_registered:
             logger.info("Project has already been registered.")
             return
 
         self.save(registered=False)
-        # check whether registration nodes have been specified
-        if not self.registration_nodes:
-            raise ValueError("No registration paths have been defined.")
         if preprocess_first:
             self.preprocess(n_parallel=n_parallel, max_registration_pixels=max_registration_pixels)
 
@@ -1034,40 +1020,27 @@ class ElastixReg(Workflow):
         if clear_all:
             cache = image = transformations = progress = final = overlap = True
 
+        def _clear_dir(directory: Path) -> None:
+            """Delete the contents of a directory and then the directory itself."""
+            for file in directory.glob("*"):
+                _safe_delete(file)
+            _safe_delete(directory)
+
         # clear transformations, cache, images
         if cache:
-            for file in self.cache_dir.glob("*"):
-                _safe_delete(file)
-            _safe_delete(self.cache_dir)
-
+            _clear_dir(self.cache_dir)
         if progress:
-            for file in self.progress_dir.glob("*"):
-                _safe_delete(file)
-            _safe_delete(self.progress_dir)
-
+            _clear_dir(self.progress_dir)
         if overlap:
-            for file in self.overlap_dir.glob("*"):
-                _safe_delete(file)
-            _safe_delete(self.overlap_dir)
-
+            _clear_dir(self.overlap_dir)
         if image:
-            for file in self.image_dir.glob("*"):
-                _safe_delete(file)
-            _safe_delete(self.image_dir)
-
+            _clear_dir(self.image_dir)
         if transformations:
-            for file in self.transformations_dir.glob("*"):
-                _safe_delete(file)
-            _safe_delete(self.transformations_dir)
-
+            _clear_dir(self.transformations_dir)
             # remove config files
-            file = self.project_dir / self.REGISTERED_CONFIG_NAME
-            _safe_delete(file)
-
+            _safe_delete(self.project_dir / self.REGISTERED_CONFIG_NAME)
         if final:
-            for file in self.final_transformations_dir.glob("*"):
-                _safe_delete(file)
-            _safe_delete(self.final_transformations_dir)
+            _clear_dir(self.final_transformations_dir)
 
     @staticmethod
     def _transforms_to_txt(transformations: dict[str, TransformSequence]) -> dict[str, list[str]]:
@@ -1099,7 +1072,8 @@ class ElastixReg(Workflow):
         return non_reg_modalities
 
     def _check_if_all_registered(self) -> bool:
-        if not all(reg_edge.get("registered") for reg_edge in self.registration_nodes):
+        """Return False (and warn) when some registration paths have not been registered yet."""
+        if self.registration_pending:
             warn(
                 "Registration has not been executed for the graph no transformations to save. Please run register()"
                 " first.",
@@ -1276,75 +1250,6 @@ class ElastixReg(Workflow):
             logger.trace(f"Saved overlap image to '{path}'.")
         return images, greys, names
 
-    def _generate_overlap_debug_image_for_modality(
-        self,
-        source: str,
-        pyramid: int = -1,
-        overwrite: bool = False,
-    ) -> tuple[list, list, list]:
-        """Generate overlap of images for EACH transformation step."""
-        # TODO: this is essentially same as above, but we need to apply each transformation step, and then
-        # export it as an image
-        # from image2image_io.utils.utilities import get_shape_of_image
-        # from koyo.visuals import save_rgb
-        #
-        # from image2image_reg.elastix.transform import transform_images_debug_for_pyramid
-        # from image2image_reg.utils.visuals import create_overlap_img
-        #
-        # images, greys, names = [], [], []  # type: ignore[var-annotated]
-        # target_pair = self.registration_paths[source]
-        # target, through = (target_pair[-1], target_pair[0]) if len(target_pair) == 2 else (target_pair[0], None)
-        # path = self.overlap_dir / f"overlap_{source}_to_{target}.png"
-        # if path.exists() and not overwrite:
-        #     logger.warning(f"Overlap image already exists at '{path}'. Skipping.")
-        #     return images, greys, names
-        #
-        # with MeasureTimer() as timer:
-        #     target_modality = self.modalities[target]
-        #     target_wrapper = self.get_wrapper(name=target_modality.name)
-        #     assert target_wrapper, f"Could not find wrapper for {target_modality.name}"
-        #     _, transform_seq, _ = self._prepare_transform(target_modality.name)
-        #     if transform_seq:
-        #         shape = target_wrapper.reader.pyramid[pyramid].shape
-        #         _, _, shape = get_shape_of_image(shape)
-        #         transform_seq.set_output_spacing(target_wrapper.reader.scale_for_pyramid(pyramid), shape[::-1])
-        #     target_images = transform_images_debug_for_pyramid(target_wrapper, transform_seq, pyramid)
-        #     logger.trace(f"Transformed {target} in {timer(since_last=True)}")
-        #     _, _, shape = get_shape_of_image(target_image)
-        #     # TODO: resample to maximum shape e.g. 1000px
-        #     images.append(target_image)
-        #     names.append(target_modality.name)
-        #     logger.trace(f"Previewing overview with {shape} ({pyramid})")
-        #
-        #     if through:
-        #         through_modality = self.modalities[through]
-        #         through_wrapper = self.get_wrapper(name=through_modality.name)
-        #         assert through_wrapper, f"Could not find wrapper for {through_modality.name}"
-        #         _, transform_seq, _ = self._prepare_transform(through_modality.name)
-        #         assert transform_seq is not None, f"Transformation is None for {through_modality.name}"
-        #         transform_seq.set_output_spacing(target_wrapper.reader.scale_for_pyramid(pyramid), shape[::-1])
-        #         images.append(transform_images_debug_for_pyramid(through_wrapper, transform_seq, pyramid))
-        #         names.append(through_modality.name)
-        #         logger.trace(f"Transformed {through} in {timer(since_last=True)}")
-        #
-        #     source_modality = self.modalities[source]
-        #     source_wrapper = self.get_wrapper(name=source_modality.name)
-        #     assert source_wrapper, f"Could not find wrapper for {source_modality.name}"
-        #     _, transform_seq, _ = self._prepare_transform(source_modality.name)
-        #     assert transform_seq is not None, f"Transformation is None for {source_modality.name}"
-        #     transform_seq.set_output_spacing(target_wrapper.reader.scale_for_pyramid(pyramid), shape[::-1])
-        #     images.append(transform_images_debug_for_pyramid(source_wrapper, transform_seq, pyramid))
-        #     names.append(source_modality.name)
-        #     logger.trace(f"Transformed {source} in {timer(since_last=True)}")
-        #
-        #     # create overlap images
-        #     overlap, greys = create_overlap_img(images)
-        #
-        #     # export gray-scale images
-        #     save_rgb(path, overlap)
-        #     logger.trace(f"Saved overlap image to '{path}'.")
-        # return images, greys, names
-
     def write(
         self,
         fmt: WriterMode = "ome-tiff",
@@ -1366,6 +1271,8 @@ class ElastixReg(Workflow):
         write_native_resolution: bool = False,
     ) -> list[Path] | None:
         """Export images after applying transformation."""
+        if fmt not in SUPPORTED_WRITE_FORMATS:
+            raise ValueError(f"Unsupported format '{fmt}'. Supported formats: {SUPPORTED_WRITE_FORMATS}.")
         self.set_logger()
         if not self._check_if_all_registered():
             logger.warning("Cannot write images as not all modalities have been registered.")
@@ -1435,6 +1342,7 @@ class ElastixReg(Workflow):
                 self._export_attachment_images(
                     merge_modalities,
                     remove_merged,
+                    fmt=fmt,
                     to_original_size=to_original_size,
                     tile_size=tile_size,
                     as_uint8=as_uint8,
@@ -1446,12 +1354,13 @@ class ElastixReg(Workflow):
 
         # export merge modalities
         if write_merged and self.merge_modalities:
-            path = self._transform_write_merge_images(
-                to_original_size=to_original_size,
-                as_uint8=as_uint8,
-                overwrite=overwrite,
+            paths.extend(
+                self._transform_write_merge_images(
+                    to_original_size=to_original_size,
+                    as_uint8=as_uint8,
+                    overwrite=overwrite,
+                ),
             )
-            paths.append(path)
         return paths
 
     def export_transforms(
@@ -1476,7 +1385,7 @@ class ElastixReg(Workflow):
             else:
                 transform_seq.to_json(filename)
 
-        if not self.is_registered:
+        if self.registration_pending:
             self.check_registration()
             return
 
@@ -1497,7 +1406,7 @@ class ElastixReg(Workflow):
                 else:
                     logger.warning(f"No transformation file found for modality {modality} (registered)")
 
-        if write_not_registered and reg_modality_list:
+        if write_not_registered and not_reg_modality_list:
             for modality in not_reg_modality_list:
                 _, transform_seq, filename = self._prepare_transform(
                     modality,
@@ -1679,7 +1588,7 @@ class ElastixReg(Workflow):
                         as_uint8,
                     ),
                 )
-            except KeyError:
+            except (KeyError, ValueError):
                 logger.exception(f"Could not find transformation data for {name}.")
         if to_write:
             if n_parallel > 1:
@@ -1699,22 +1608,46 @@ class ElastixReg(Workflow):
         rename: bool = False,
         overwrite: bool = False,
     ) -> list[Path]:
-        from image2image_reg.elastix.transform import transform_attached_shape
+        return self._export_attachment_files("shapes", clip=clip, rename=rename, overwrite=overwrite)
 
-        paths = []
+    def _export_attachment_points(
+        self,
+        n_parallel: int = 1,
+        clip: str = "ignore",
+        rename: bool = False,
+        overwrite: bool = False,
+    ) -> list[Path]:
+        return self._export_attachment_files("points", clip=clip, rename=rename, overwrite=overwrite)
+
+    def _export_attachment_files(
+        self,
+        kind: ty.Literal["shapes", "points"],
+        clip: str = "ignore",
+        rename: bool = False,
+        overwrite: bool = False,
+    ) -> list[Path]:
+        """Transform and export attached shape (GeoJSON) or point files to the image directory.
+
+        Files attached to a modality without a transformation are copied as-is.
+        """
+        from image2image_reg.elastix.transform import transform_attached_point, transform_attached_shape
+
+        paths: list[Path] = []
         errors = []
         attached_to_modality_transform = {}
         attached_to_modality_image_shape = {}
 
-        if not self.attachment_shapes:
+        attachments = self.attachment_shapes if kind == "shapes" else self.attachment_points
+        if not attachments:
             return paths
 
         # export attachment modalities
         with MeasureTimer() as timer:
-            for _, attached_dict in tqdm(self.attachment_shapes.items(), desc="Exporting attachment shapes..."):
+            for _, attached_dict in tqdm(attachments.items(), desc=f"Exporting attachment {kind}..."):
                 attached_to = attached_dict["attach_to"]
-                # get pixel size - if the pixel size is not 1.0, then data is in physical, otherwise index coordinates
-                shape_pixel_size = attached_dict["pixel_size"]
+                # get pixel size - 1.0 means that the pixel size was not specified (1 px = 1 um), otherwise the data is
+                # in pixel (index) coordinates and will be converted using the pixel size
+                pixel_size = attached_dict["pixel_size"]
                 attach_to_modality = self.modalities[attached_to]
                 if attached_to not in attached_to_modality_transform:
                     _, transform_seq, _ = self._prepare_transform(attach_to_modality.name)
@@ -1735,95 +1668,41 @@ class ElastixReg(Workflow):
                         logger.trace(f"Skipping {attached_to} as it already exists ({output_path}).")
                         continue
                     if transform_seq is None:
-                        output_path.write_bytes(file.read_bytes())
-                    else:
-                        try:
+                        output_path.write_bytes(Path(file).read_bytes())
+                        paths.append(output_path)
+                        continue
+                    try:
+                        if kind == "shapes":
                             path = transform_attached_shape(
                                 transform_seq,
                                 file,
-                                shape_pixel_size,
+                                pixel_size,
                                 output_path,
                                 silent=False,
                                 mode="geojson",
                                 image_shape=image_shape,
                                 clip=clip,
                             )
-                            logger.trace(f"Exported {file} to {attached_to} in {timer(since_last=True)}")
-                            paths.append(path)
-                        except (KeyError, ValueError):
-                            errors.append(file)
-                            logger.exception(f"Could not export {file} to {attached_to}.")
-        if errors:
-            logger.error(f"Failed to export {len(errors)} attachment shapes.")
-        if paths:
-            logger.info(f"Exporting attachment shapes took {timer()}.")
-        return paths
-
-    def _export_attachment_points(
-        self,
-        n_parallel: int = 1,
-        clip: str = "ignore",
-        rename: bool = False,
-        overwrite: bool = False,
-    ) -> list[Path]:
-        from image2image_reg.elastix.transform import transform_attached_point
-
-        errors = []
-        paths = []
-        attached_to_modality_transform = {}
-        attached_to_modality_image_shape = {}
-
-        if not self.attachment_points:
-            return paths
-
-        # export attachment modalities
-        with MeasureTimer() as timer:
-            for _, attached_dict in tqdm(self.attachment_points.items(), desc="Exporting attachment points..."):
-                attached_to = attached_dict["attach_to"]
-                # get pixel size - if the pixel size is not 1.0, then data is in physical, otherwise index coordinates
-                shape_pixel_size = attached_dict["pixel_size"]
-                attach_to_modality = self.modalities[attached_to]
-                if attached_to not in attached_to_modality_transform:
-                    _, transform_seq, _ = self._prepare_transform(attach_to_modality.name)
-                    attached_to_modality_transform[attached_to] = transform_seq
-                transform_seq = attached_to_modality_transform[attached_to]
-                if attached_to not in attached_to_modality_image_shape:
-                    attached_to_modality_image_shape[attached_to] = self.get_wrapper(
-                        name=attached_to,
-                    ).reader.image_shape
-                image_shape = attached_to_modality_image_shape[attached_to]
-                for file in attached_dict["files"]:
-                    logger.trace(f"Exporting {file} to {attached_to}...")
-                    name = Path(file).stem
-                    suffix = Path(file).suffix
-                    filename = make_new_name(name, attached_to, suffix=suffix) if rename else f"{name}{suffix}"
-                    output_path = self.image_dir / filename
-                    if output_path.exists() and not overwrite:
-                        logger.trace(f"Skipping {attached_to} as it already exists ({output_path}).")
-                        continue
-                    if transform_seq is None:
-                        output_path.write_bytes(file.read_bytes())
-                    else:
-                        try:
+                        else:
                             path = transform_attached_point(
                                 transform_seq,
                                 file,
-                                shape_pixel_size,
+                                pixel_size,
                                 output_path,
                                 silent=False,
-                                as_image=False,  # not transform_sequence.is_linear,
+                                as_image=False,
                                 image_shape=image_shape,
                                 clip=clip,
                             )
-                            logger.trace(f"Exported {file} to {attached_to} in {timer(since_last=True)}")
-                            paths.append(path)
-                        except KeyError:  # ValueError):
-                            logger.exception(f"Could not export {file} to {attached_to}.")
-                            errors.append(file)
+                        logger.trace(f"Exported {file} to {attached_to} in {timer(since_last=True)}")
+                        paths.append(path)
+                    except (KeyError, ValueError):
+                        errors.append(file)
+                        logger.exception(f"Could not export {file} to {attached_to}.")
         if errors:
-            logger.error(f"Failed to export {len(errors)} attachment points.")
+            logger.error(f"Failed to export {len(errors)} attachment {kind}.")
         if paths:
-            logger.info(f"Exporting attachment points took {timer()}.")
+            logger.info(f"Exporting attachment {kind} took {timer()}.")
         return paths
 
     def _export_attachment_images(
@@ -1874,8 +1753,6 @@ class ElastixReg(Workflow):
                         fmt,
                         tile_size,
                         as_uint8,
-                        None,
-                        # lambda: (True, attach_to_modality_key, to_original_size),
                     ),
                 )
             if to_write:
@@ -1905,7 +1782,7 @@ class ElastixReg(Workflow):
 
         from image2image_reg.wrapper import registration_cache_extra
 
-        if modality not in self.modalities or not self.is_registered:
+        if modality not in self.modalities or self.registration_pending:
             message = "A known modality and completed registration are required."
             raise ValueError(message)
         self.load_preprocessed_cache()
@@ -1927,7 +1804,9 @@ class ElastixReg(Workflow):
         attachment: bool = False,
         attachment_modality: Modality | None = None,
     ) -> tuple[Modality, TransformSequence | None, Path]:
-        try:
+        # only modalities without a registration path are treated as not-registered; any other missing data
+        # (e.g. transformations or preprocessed cache) must raise instead of silently exporting untransformed images
+        if edge_key in self.registration_paths:
             return self._prepare_registered_transform(
                 edge_key,
                 to_original_size=to_original_size,
@@ -1935,14 +1814,13 @@ class ElastixReg(Workflow):
                 attachment=attachment,
                 attachment_modality=attachment_modality,
             )
-        except KeyError:
-            return self._prepare_not_registered_transform(
-                edge_key,
-                to_original_size=to_original_size,
-                rename=rename,
-                attachment=attachment,
-                attachment_modality=attachment_modality,
-            )
+        return self._prepare_not_registered_transform(
+            edge_key,
+            to_original_size=to_original_size,
+            rename=rename,
+            attachment=attachment,
+            attachment_modality=attachment_modality,
+        )
 
     def _get_registration_pixel_cap_factor(self, modality_key: str) -> float:
         """Return registration-only pixel cap factor for a modality."""
@@ -1981,6 +1859,11 @@ class ElastixReg(Workflow):
         rename: bool = False,
     ) -> tuple[Modality, TransformSequence, Path]:
         final_modality_key = self.registration_paths[edge_key][-1]
+        if "full-transform-seq" not in self.transformations.get(edge_key, {}):
+            raise ValueError(
+                f"No registration transforms for '{edge_key}'. Run `register()` first, or load the project without"
+                f" `quick=True`."
+            )
         transform_seq = self.transformations[edge_key]["full-transform-seq"].copy()
 
         # modality_key = None
@@ -1995,11 +1878,7 @@ class ElastixReg(Workflow):
         # handle original size
         if self.original_size_transforms.get(final_modality_key) and to_original_size:
             logger.trace("Adding transform to original size...")
-            original_size_transform = self.original_size_transforms[final_modality_key]
-            if isinstance(original_size_transform, list):
-                original_size_transform = original_size_transform[0]
-            orig_size_rt = TransformSequence(Transform(original_size_transform), transform_sequence_index=[0])
-            transform_seq.append(orig_size_rt)
+            transform_seq.append(_original_size_transform_sequence(self.original_size_transforms[final_modality_key]))
 
         # handle downsampling
         if preprocessing_modality.preprocessing and preprocessing_modality.preprocessing.downsample > 1:
@@ -2019,6 +1898,16 @@ class ElastixReg(Workflow):
             modality = attachment_modality
         return modality, transform_seq, self.image_dir / filename
 
+    def _identity_transform_sequence(self, modality_key: str) -> TransformSequence:
+        """Return an identity transform sequence on the cached (pre-processed) grid of a modality."""
+        from image2image_reg.elastix.transform_utils import identity_elx_transform
+
+        transform = identity_elx_transform(
+            self.preprocessed_cache["image_sizes"][modality_key],
+            self.preprocessed_cache["image_spacing"][modality_key],
+        )
+        return TransformSequence([Transform(transform)], transform_sequence_index=[0])
+
     def _prepare_not_registered_transform(
         self,
         modality_key: str,
@@ -2028,7 +1917,6 @@ class ElastixReg(Workflow):
         rename: bool = False,
         cache_extra: str | None = None,
     ) -> tuple[Modality, TransformSequence | None, Path]:
-        from image2image_reg.elastix.transform_utils import identity_elx_transform
         from image2image_reg.wrapper import ImageWrapper
 
         logger.trace(f"Preparing transforms for non-registered modality : {modality_key} ")
@@ -2037,7 +1925,8 @@ class ElastixReg(Workflow):
         filename = f"{modality_key}_registered" if rename else Path(modality.path).name
 
         transform_seq = None
-        # handle any spatial pre-processing
+        # handle any spatial pre-processing. The original-size transform only undoes the modality's own crop, so it is
+        # never applied on its own: an edge-only crop (target preprocessing override) leaves this modality unchanged.
         if modality.preprocessing and (
             modality.preprocessing.rotate_counter_clockwise != 0
             or modality.preprocessing.flip
@@ -2050,38 +1939,17 @@ class ElastixReg(Workflow):
             if cache_extra is not None and not initial_transform:
                 message = f"Preparation transforms are missing for {modality_key}."
                 raise ValueError(message)
-            original_size_transform = None
-            if to_original_size:
+            transform_seq = _to_transform_sequence(initial_transform)
+            if transform_seq is None:
+                logger.warning(f"No cached preparation transforms for {modality_key}; exporting it untransformed.")
+
+            elif to_original_size and modality.is_cropped():
+                # fall back to the transform stored during registration when the cache does not have it
                 original_size_transform = ImageWrapper.load_original_size_transform(
                     modality, self.cache_dir, extra=cache_extra
-                )
-                self.original_size_transforms[modality_key] = original_size_transform
-
-            if initial_transform:
-                transform_seq = TransformSequence(
-                    [Transform(t) for t in initial_transform],
-                    transform_sequence_index=list(range(len(initial_transform))),
-                )
-            if original_size_transform:
-                original_size_transform_seq = TransformSequence(
-                    [Transform(t) for t in original_size_transform],
-                    transform_sequence_index=list(range(len(original_size_transform))),
-                )
-                if transform_seq:
-                    transform_seq.append(original_size_transform_seq)
-                else:
-                    transform_seq = original_size_transform_seq
-
-        # handle original
-        if to_original_size and self.original_size_transforms.get(modality_key, None):
-            o_size_tform = self.original_size_transforms[modality_key]
-            if isinstance(o_size_tform, list):
-                o_size_tform = o_size_tform[0]
-            original_size_transform_seq = TransformSequence(Transform(o_size_tform), transform_sequence_index=[0])
-            if transform_seq:
-                transform_seq.append(original_size_transform_seq)
-            else:
-                transform_seq = original_size_transform_seq
+                ) or self.original_size_transforms.get(modality_key)
+                if original_size_transform:
+                    transform_seq.append(_original_size_transform_sequence(original_size_transform))
 
         # handle down-sampling
         if modality.preprocessing and modality.preprocessing.downsample > 1 and transform_seq:
@@ -2090,17 +1958,7 @@ class ElastixReg(Workflow):
             else:
                 transform_seq.set_output_spacing(modality.output_pixel_size)
         elif modality.preprocessing and modality.preprocessing.downsample > 1 and not transform_seq:
-            transform_seq = TransformSequence(
-                [
-                    Transform(
-                        identity_elx_transform(
-                            self.preprocessed_cache["image_sizes"][modality_key],
-                            self.preprocessed_cache["image_spacing"][modality_key],
-                        ),
-                    ),
-                ],
-                transform_sequence_index=[0],
-            )
+            transform_seq = self._identity_transform_sequence(modality_key)
             output_pixel_size = (
                 self._get_output_grid_for_modality(modality.name)[0]
                 if not modality.output_pixel_size
@@ -2112,30 +1970,10 @@ class ElastixReg(Workflow):
                 self._apply_output_grid_for_modality(transform_seq, modality.name)
         # handle resampling
         if not transform_seq and modality.output_pixel_size:
-            transform_seq = TransformSequence(
-                [
-                    Transform(
-                        identity_elx_transform(
-                            self.preprocessed_cache["image_sizes"][modality_key],
-                            self.preprocessed_cache["image_spacing"][modality_key],
-                        ),
-                    ),
-                ],
-                transform_sequence_index=[0],
-            )
+            transform_seq = self._identity_transform_sequence(modality_key)
             transform_seq.set_output_spacing(modality.output_pixel_size)
         elif not transform_seq and self._get_registration_pixel_cap_factor(modality.name) != 1.0:
-            transform_seq = TransformSequence(
-                [
-                    Transform(
-                        identity_elx_transform(
-                            self.preprocessed_cache["image_sizes"][modality_key],
-                            self.preprocessed_cache["image_spacing"][modality_key],
-                        ),
-                    ),
-                ],
-                transform_sequence_index=[0],
-            )
+            transform_seq = self._identity_transform_sequence(modality_key)
             self._apply_output_grid_for_modality(transform_seq, modality.name)
         elif (
             transform_seq
@@ -2160,7 +1998,6 @@ class ElastixReg(Workflow):
         fmt: WriterMode = "ome-tiff",
         tile_size: int = 512,
         as_uint8: bool | None = None,
-        prep_func: ty.Callable | None = None,
         preview: bool = False,
     ) -> Path:
         """Transform and write image."""
@@ -2168,21 +2005,7 @@ class ElastixReg(Workflow):
 
         from image2image_reg.wrapper import ImageWrapper
 
-        if not modality and not prep_func:
-            raise ValueError("Either modality or prep_func must be specified.")
-        if prep_func:
-            attachment, attach_to_modality, to_original_size = prep_func()
-            if attach_to_modality is None:
-                attach_to_modality = modality
-            modality_name = modality
-            modality_for_name = self.modalities[modality_name] if isinstance(modality_name, str) else modality_name
-            modality, transformations, filename = self._prepare_registered_transform(
-                attach_to_modality,
-                attachment=attachment,
-                attachment_modality=modality_for_name,
-                to_original_size=to_original_size,
-            )
-        elif isinstance(modality, str):
+        if isinstance(modality, str):
             modality = self.modalities[modality]
 
         as_uint8_ = as_uint8
@@ -2209,6 +2032,9 @@ class ElastixReg(Workflow):
                 raise ValueError("No channel names have been specified.")
             if len(channel_names) > wrapper.reader.n_channels:
                 raise ValueError("More channel names have been specified than there are channels.")
+            # names may be given for every channel of the image; the writer expects one per exported channel
+            if channel_ids and len(channel_names) != len(channel_ids):
+                channel_names = [channel_names[i] for i in channel_ids]
 
         # override as_uint8 if explicitly specified
         if isinstance(as_uint8_, bool):
@@ -2235,41 +2061,38 @@ class ElastixReg(Workflow):
         from image2image_io.models.merge import MergeImages
         from image2image_io.writers.merge_tiff_writer import MergeOmeTiffWriter
 
-        def _determine_attachment(_image: str):
-            if _image in self.attachment_images:
-                return self.attachment_images[_image], True
-            return None, False
-
         as_uint8_ = as_uint8
         merged_paths = []
         for merge_name, sub_images in self.merge_modalities.items():
             paths = []
             pixel_sizes = []
             channel_names = []
-            channel_ids = []
+            channel_ids: list[list[int] | None] = []
             as_uint_all = []
             transformations: list[TransformSequence] = []
-            self._find_not_registered_modalities()
             for name in sub_images:
-                attachment, attachment_modality = _determine_attachment(name)
                 modality = self.modalities[name]
                 paths.append(modality.path)
                 pixel_sizes.append(modality.pixel_size)
-                channel_names_ = modality.channel_names
+                channel_names.append(modality.channel_names)
+                # keep channel ids aligned with sub_images (None = all channels)
+                channel_ids.append(modality.export.channel_ids if modality.export else None)
                 if modality.export:
-                    channel_ids.append(modality.export.channel_ids)
                     as_uint_all.append(modality.export.as_uint8)
-                    # if modality.export.channel_names:
-                    #     channel_names_ = modality.export.channel_names
-                channel_names.append(channel_names_)
-                as_uint8 = all(as_uint_all)
-                _, transform_seq, _ = self._prepare_transform(
-                    name,
-                    attachment=attachment,
-                    attachment_modality=attachment_modality,
-                    to_original_size=to_original_size,
-                )
+                # attachment images follow the transformation of the modality they are attached to
+                attach_to = self.attachment_images.get(name)
+                if attach_to:
+                    _, transform_seq, _ = self._prepare_transform(
+                        attach_to,
+                        attachment=True,
+                        attachment_modality=modality,
+                        to_original_size=to_original_size,
+                    )
+                else:
+                    _, transform_seq, _ = self._prepare_transform(name, to_original_size=to_original_size)
                 transformations.append(transform_seq)
+            # same semantics as `_transform_write_image`: None unless set in the export settings
+            as_uint8 = all(as_uint_all) if as_uint_all else None
 
             # override as_uint8 if explicitly specified
             if isinstance(as_uint8_, bool):
@@ -2331,19 +2154,13 @@ class ElastixReg(Workflow):
                     },
                 )
 
-        modalities_out: dict[str, dict] = {}
-        for modality in self.modalities.values():
-            modalities_out[modality.name] = modality.to_dict()
-
         # write config
         config: ElastixRegConfig = {
             "schema_version": "1.1",
             "name": self.name,
-            # "output_dir": str(self.project_dir),
             "cache_images": self.cache_images,
-            # "cache_dir": str(self.cache_dir),
             "pairwise": self.pairwise,
-            "modalities": modalities_out,
+            "modalities": self._get_modalities_config(),
             "registration_paths": registration_paths,
             "registration_graph_edges": reg_graph_edges if registered else None,
             "original_size_transforms": self.original_size_transforms if registered else None,
@@ -2352,29 +2169,9 @@ class ElastixReg(Workflow):
             "registration_pixel_cap_factors": self.preprocessed_cache["registration_pixel_cap_factors"]
             if registered
             else None,
-            "attachment_shapes": self.attachment_shapes if len(self.attachment_shapes) > 0 else None,
-            "attachment_points": self.attachment_points if len(self.attachment_points) > 0 else None,
-            "attachment_images": self.attachment_images if len(self.attachment_images) > 0 else None,
-            "merge": self.merge_images,
-            "merge_images": self.merge_modalities if len(self.merge_modalities) > 0 else None,
+            **self._get_attachment_and_merge_config(),
         }
         return config
-
-    def save(self, registered: bool = False, auto: bool = False, **kwargs: ty.Any) -> Path:
-        """Save configuration to file."""
-        status = "registered" if registered is True else "setup"
-        config = self._get_config(registered)
-        ts = time.strftime("%Y%m%d-%H%M%S")
-        filename = (
-            f"{ts}-{self.name}-configuration-{status}.json"
-            if auto
-            else (self.REGISTERED_CONFIG_NAME if registered else self.CONFIG_NAME)
-        )
-        path = self.project_dir / filename
-        self.project_dir.mkdir(exist_ok=True, parents=True)
-        write_json_data(path, config)
-        logger.trace(f"Saved configuration to '{path}'.")
-        return path
 
     def save_to_wsireg(self, filename: PathLike | None = None, registered: bool = False) -> Path:
         """Save workflow configuration."""
@@ -2457,6 +2254,56 @@ class ElastixReg(Workflow):
                 iwsreg.add_registration_path(name, reference, ["rigid", "affine", "nl"])
         iwsreg.save()
         return iwsreg
+
+
+def _compose_renames(renames: list[tuple[str, str]]) -> dict[str, str]:
+    """Collapse a chain of (old, new) renames into {original name: current name}."""
+    mapping: dict[str, str] = {}
+    for old, new in renames:
+        original = next((k for k, v in mapping.items() if v == old), old)
+        mapping[original] = new
+    return {k: v for k, v in mapping.items() if k != v}
+
+
+def _rename_transform_key(key: str, mapping: dict[str, str]) -> str:
+    """Rename the modality in `initial-<name>[-NN]` and `NNN-to-<name>` transformation keys."""
+    for old, new in mapping.items():
+        match = re.fullmatch(rf"initial-{re.escape(old)}(-\d+)?", key)
+        if match:
+            return f"initial-{new}{match.group(1) or ''}"
+        match = re.fullmatch(rf"(\d+-to-){re.escape(old)}", key)
+        if match:
+            return f"{match.group(1)}{new}"
+    return key
+
+
+def _move_files(moves: list[tuple[Path, Path]]) -> None:
+    """Rename files in two steps so that swapped names do not overwrite each other."""
+    staged = []
+    for source, destination in moves:
+        temporary = source.with_name(source.name + ".renaming")
+        source.rename(temporary)
+        staged.append((source, temporary, destination))
+    for source, temporary, destination in staged:
+        if destination.exists():
+            logger.warning(f"Cannot rename '{source.name}' to '{destination.name}' as it already exists.")
+            temporary.rename(source)
+        else:
+            temporary.rename(destination)
+
+
+def _to_transform_sequence(transforms: list[dict] | None) -> TransformSequence | None:
+    """Convert a list of elastix transform dicts into a transform sequence (None when there are no transforms)."""
+    if not transforms:
+        return None
+    return TransformSequence([Transform(t) for t in transforms], transform_sequence_index=list(range(len(transforms))))
+
+
+def _original_size_transform_sequence(transform: dict | list[dict]) -> TransformSequence:
+    """Convert a stored original-size transform (a dict or a single-item list) into a transform sequence."""
+    if isinstance(transform, list):
+        transform = transform[0]
+    return TransformSequence(Transform(transform), transform_sequence_index=[0])
 
 
 def _get_with_suffix(p: Path, fmt: str) -> Path:

@@ -155,6 +155,7 @@ def _normalize_channel_axis_for_preprocessing(array: ty.Any, reader: BaseReader)
 
 
 def _resample_mask_to_image(mask: sitk.Image | None, image: sitk.Image) -> sitk.Image | None:
+    """Resample a mask onto an image grid (nearest neighbour), returning it unchanged if the sizes already match."""
     if mask is None or mask.GetSize() == image.GetSize():
         return mask
     transform = sitk.Transform(image.GetDimension(), sitk.sitkIdentity)
@@ -381,7 +382,8 @@ class ImageWrapper:
                 self.image = sitk.ReadImage(str(filename))
                 self.initial_transforms = read_json_data(filename_with_suffix(filename, "initial", ".json"))
             logger.trace(f"Loaded image from cache: {filename} for {self.modality.name}")
-            if filename_with_suffix(filename, "preprocessing", ".json").exists():
+            # don't replace an explicit (edge-override) preprocessing with the modality-level one
+            if self.preprocessing is None and filename_with_suffix(filename, "preprocessing", ".json").exists():
                 self.preprocessing = Preprocessing(
                     **read_json_data(filename_with_suffix(filename, "preprocessing", ".json")),
                 )

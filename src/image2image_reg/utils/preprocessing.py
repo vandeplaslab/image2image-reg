@@ -440,6 +440,8 @@ def preprocess_intensity(
         if image.GetDepth() > 1:
             logger.warning("Image has more than one channel, mean intensity projection will be used")
             image = sitk_mean_int_proj(image)
+            # mean projection returns a float image, so convert it again
+            image = convert_and_cast(image, preprocessing)
             logger.trace(f"Mean intensity projection applied in {timer(since_last=True)} ({image.GetSize()})")
         # background removal
         try:
@@ -645,14 +647,6 @@ def preprocess_spatial(
                 f" transformation in {timer(since_last=True)} ({image.GetSize()})"
             )
 
-        # crop to bbox
-        # if mask and preprocessing.use_crop:
-        #     logger.trace("Computing mask bounding box")
-        #     if preprocessing.crop_bbox is None:
-        #         mask_bbox = compute_mask_to_bbox(mask)
-        #         preprocessing.crop_bbox = mask_bbox
-        #         logger.trace(f"Computed mask bounding box: {mask_bbox}")
-
         original_size_transform = None
         if preprocessing.use_crop and (preprocessing.crop_bbox or preprocessing.crop_polygon):
             if preprocessing.crop_bbox:
@@ -739,7 +733,11 @@ def preprocess(
     check: bool = False,
     spatial: bool = True,
 ) -> tuple[sitk.Image, sitk.Image, list, list]:
-    """Run full intensity and spatial preprocessing."""
+    """Run full intensity and spatial preprocessing.
+
+    The `preprocessing` object is copied so the caller's instance is never modified.
+    """
+    preprocessing = preprocessing.model_copy(deep=True)
     # force invert intensity for dark images
     if check:
         if preprocessing.image_type == ImageType.DARK:
@@ -752,18 +750,7 @@ def preprocess(
     # Always convert to uint8
     preprocessing.as_uint8 = True
 
-    with MeasureTimer() as timer:
-        image = convert_and_cast(image, preprocessing)
-        # reduction to a single channel
-        if preprocessing.max_intensity_projection and image.GetDepth() > 1:
-            image = sitk_max_int_proj(image)
-            logger.trace(f"Maximum intensity projection applied in {timer(since_last=True)} ({image.GetSize()})")
-        if image.GetDepth() > 1:
-            logger.warning("Image has more than one channel, mean intensity projection will be used")
-            image = sitk_mean_int_proj(image)
-            logger.trace(f"Mean intensity projection applied in {timer(since_last=True)} ({image.GetSize()})")
-
-    # intensity-based pre-processing
+    # intensity-based pre-processing (includes conversion to uint8 and reduction to a single channel)
     image = preprocess_intensity(image, preprocessing, pixel_size, is_rgb)
     # spatial pre-processing
     image, mask, transforms, original_size_transform = preprocess_spatial(

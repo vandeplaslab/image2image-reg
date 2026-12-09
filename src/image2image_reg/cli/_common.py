@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import typing as ty
+from functools import partial
 from pathlib import Path
 
 import click
-from koyo.click import cli_parse_paths_sort, cli_parse_paths_sort_auto_glob
+from koyo.click import cli_parse_paths_sort, cli_parse_paths_sort_auto_glob, warning_msg
 from koyo.system import is_installed
+from koyo.timer import MeasureTimer
 from koyo.typing import PathLike
 from loguru import logger
+
+from image2image_reg.enums import PreprocessingOptions
 
 if ty.TYPE_CHECKING:
     from image2image_reg.models import Preprocessing
@@ -45,7 +49,7 @@ as_uint8_ = click.option(
     show_default=True,
 )
 original_size_ = click.option(
-    "-o/-O",
+    "-o/-x",
     "--original_size/--no_original_size",
     help="Write images in their original size after applying transformations.",
     is_flag=True,
@@ -220,7 +224,8 @@ files_ = click.option(
     required=True,
     callback=cli_parse_paths_sort_auto_glob,
 )
-output_dir_ = click.option(
+_output_dir = partial(
+    click.option,
     "-o",
     "--output_dir",
     help="Output directory where the project should be saved to.",
@@ -228,15 +233,8 @@ output_dir_ = click.option(
     show_default=True,
     required=True,
 )
-output_dir_current_ = click.option(
-    "-o",
-    "--output_dir",
-    help="Output directory where the project should be saved to.",
-    type=click.Path(exists=True, resolve_path=True, file_okay=False, dir_okay=True),
-    default=".",
-    show_default=True,
-    required=True,
-)
+output_dir_ = _output_dir()
+output_dir_current_ = _output_dir(default=".")
 pixel_size_opt_ = click.option(
     "-s",
     "--pixel_size",
@@ -265,25 +263,78 @@ attach_image_ = click.option(
     required=True,
     callback=cli_parse_paths_sort,
 )
-attach_points_ = click.option(
+_attach_file = partial(
+    click.option,
     "-f",
     "--file",
-    help="Path to GeoJSON file that should be attached to the <attach_to> modality.",
     type=click.UNPROCESSED,
     show_default=True,
     multiple=True,
     required=True,
     callback=cli_parse_paths_sort,
 )
-attach_shapes_ = click.option(
-    "-f",
-    "--file",
-    help="Path to GeoJSON file that should be attached to the <attach_to> modality.",
-    type=click.UNPROCESSED,
+attach_points_ = _attach_file(
+    help="Path to points file (csv/tsv/txt) that should be attached to the <attach_to> modality.",
+)
+attach_shapes_ = _attach_file(help="Path to GeoJSON file that should be attached to the <attach_to> modality.")
+merge_ = click.option(
+    "--merge/--no_merge",
+    help="Merge modalities once co-registered.",
+    is_flag=True,
+    default=True,
+    show_default=True,
+)
+cache_ = click.option(
+    "--cache/--no_cache",
+    help="Cache pre-processed images to speed things up in case you must redo something.",
+    is_flag=True,
+    default=True,
+    show_default=True,
+)
+auto_ = click.option(
+    "--auto",
+    help="Automatically add all modalities inside a project.",
+    is_flag=True,
+    default=None,
+    show_default=True,
+)
+merge_modality_ = click.option(
+    "-m",
+    "--modality",
+    help="Name of the modality that should be merged.",
+    type=click.STRING,
     show_default=True,
     multiple=True,
+    required=False,
+    default=None,
+)
+preprocessing_ = click.option(
+    "-P",
+    "--preprocessing",
+    help="Kind of pre-processing that will be applied to the specified modality.",
+    type=click.Choice(PreprocessingOptions, case_sensitive=False),
+    default=["basic"],
+    show_default=True,
+    required=False,
+    multiple=True,
+)
+suffix_ = click.option(
+    "-S",
+    "--suffix",
+    help="Suffix appended to the filename.",
+    type=click.STRING,
+    show_default=True,
+    default="_transformed",
+    multiple=False,
     required=True,
-    callback=cli_parse_paths_sort,
+)
+recursive_ = click.option(
+    "-R",
+    "--recursive",
+    help="Recursively search for paths.",
+    is_flag=True,
+    default=False,
+    show_default=True,
 )
 
 
@@ -304,11 +355,13 @@ def get_preprocessing(
     method: str | None = None,
 ) -> Preprocessing | None:
     """Get a pre-processing object."""
-    from image2image_reg.models import Preprocessing
+    from image2image_reg.enums import ImageType
+    from image2image_reg.models.preprocessing import IMAGE_TYPE_ALIASES, Preprocessing
 
-    if preprocessing in ["dark", "fluorescence"]:
+    image_type = IMAGE_TYPE_ALIASES.get(preprocessing) if preprocessing else None
+    if image_type == ImageType.DARK:
         pre = Preprocessing.fluorescence()
-    elif preprocessing in ["light", "brightfield"]:
+    elif image_type == ImageType.LIGHT:
         pre = Preprocessing.brightfield()
     elif preprocessing == "basic":
         pre = Preprocessing.basic()
@@ -327,11 +380,15 @@ def get_preprocessing(
             raise ValueError("Affine must be a JSON file.")
         # will be automatically converted to a numpy array
         pre.affine = affine  # type: ignore[assignment]
+    if pre is None:
+        return None
     if method == "auto":
-        if preprocessing in ["dark", "fluorescence"]:
+        if image_type == ImageType.DARK:
             pre.method = "MaxIntensityProjection"
-        elif preprocessing in ["light", "brightfield"]:
+        elif image_type == ImageType.LIGHT:
             pre.method = "ColorfulStandardizer"
+        else:
+            pre.method = "I2RegPreprocessor"
     elif method is not None:
         pre.method = method
     return pre
@@ -359,3 +416,106 @@ def set_logger(verbosity: float, no_color: bool, log: PathLike | None = None) ->
             logger=logger,
             remove=False,
         )
+
+
+def normalize_write_attached(
+    write_attached: bool,
+    write_attached_images: bool | None = None,
+    write_attached_shapes: bool | None = None,
+    write_attached_points: bool | None = None,
+) -> tuple[bool, bool | None, bool | None, bool | None]:
+    """Resolve `--write_attached` against the per-kind `--wai/--was/--wap` flags.
+
+    Any explicit per-kind flag disables `write_attached`; otherwise `write_attached` turns all kinds on.
+
+    Returns
+    -------
+    tuple
+        `(write_attached, write_attached_images, write_attached_shapes, write_attached_points)`.
+    """
+    if any(v is not None for v in [write_attached_images, write_attached_shapes, write_attached_points]):
+        write_attached = False
+    if write_attached:
+        write_attached_images = write_attached_shapes = write_attached_points = True
+    return write_attached, write_attached_images, write_attached_shapes, write_attached_points
+
+
+def _run_project(worker: ty.Callable[..., ty.Any], path: PathLike, n_parallel: int) -> tuple[PathLike, bool]:
+    """Run `worker` on one project; a raised exception or a `False` return value counts as failure."""
+    from koyo.system import reraise_exception_if_debug
+
+    try:
+        return path, worker(path, n_parallel=n_parallel) is not False
+    except Exception as exc:
+        reraise_exception_if_debug(exc, f"Failed to process {path}.")
+        return path, False
+
+
+def run_per_project(
+    worker: ty.Callable[..., ty.Any],
+    paths: ty.Sequence[PathLike],
+    n_parallel: int,
+    parallel_mode: str,
+    action: str,
+) -> list[PathLike]:
+    """Run `worker` once per project, either serially or in outer-parallel mode.
+
+    Parameters
+    ----------
+    worker : Callable
+        Called as `worker(path, n_parallel=...)`; bind any other arguments by keyword with `functools.partial`.
+        It fails by raising or by returning `False`.
+    paths : Sequence[PathLike]
+        Project paths.
+    n_parallel : int
+        Number of parallel actions. In outer-parallel mode each worker gets `n_parallel=1`.
+    parallel_mode : str
+        `"outer"` runs projects in parallel (when there is more than one), anything else runs them serially.
+    action : str
+        Verb used in the failure summary, e.g. "register".
+
+    Returns
+    -------
+    list[PathLike]
+        Projects that failed. One failing project does not stop the others.
+    """
+    from mpire import WorkerPool
+
+    failed: list[PathLike] = []
+    with MeasureTimer() as timer:
+
+        def _collect(path: PathLike, success: bool) -> None:
+            log_func = logger.info if success else logger.error
+            log_func(f"Finished processing {path} in {timer(since_last=True)}")
+            if not success:
+                failed.append(path)
+
+        if n_parallel > 1 and len(paths) > 1 and parallel_mode == "outer":
+            logger.trace(f"Running {n_parallel} actions in parallel.")
+            with WorkerPool(n_parallel) as pool:
+                # each job is only (path, n_parallel); everything else is bound to `worker` by keyword
+                jobs = [(path, 1) for path in paths]
+                for path, success in pool.imap(partial(_run_project, worker), jobs):
+                    _collect(path, success)
+        else:
+            for path in paths:
+                _collect(*_run_project(worker, path, n_parallel))
+    if failed:
+        failed_paths = "\n- ".join(str(path) for path in failed)
+        logger.error(f"Failed to {action} the following projects:\n- {failed_paths}")
+    return failed
+
+
+def open_in_viewer(project_dir: PathLike) -> None:
+    """Open registered images in i2i-viewer."""
+    try:
+        from image2image.main import run
+    except ImportError:
+        warning_msg("image2image is not installed. Cannot open viewer.")
+        return
+
+    image_dir = Path(project_dir) / "Images"
+    if not image_dir.exists() or len(list(image_dir.glob("*.ome.tiff"))) == 0:
+        warning_msg(f"No images found in {image_dir}. Cannot open viewer.")
+        return
+    run(tool="viewer", image_dir=image_dir)

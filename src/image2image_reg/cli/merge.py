@@ -5,11 +5,13 @@ from __future__ import annotations
 import typing as ty
 
 import click
-from image2image_io.cli._common import as_uint8_, bbox_, fmt_, overwrite_
+from image2image_io.cli._common import as_uint8_, bbox_, overwrite_
 from image2image_io.enums import WriterMode
 from koyo.click import Parameter, cli_parse_paths_sort, print_parameters
 from koyo.timer import MeasureTimer
 from loguru import logger
+
+from image2image_reg.workflows.merge import SUPPORTED_MERGE_FORMATS
 
 EMPTY_CHANNEL_ID_MESSAGE = "Channel ids cannot contain empty entries."
 INVALID_CHANNEL_RANGE_MESSAGE = "Invalid channel range: {value!r}."
@@ -68,9 +70,21 @@ def _parse_channel_id(ctx: click.Context, param: click.Parameter, value: str) ->
     return channel_id
 
 
+# only the formats supported by `workflows.merge.merge` (image2image-io's `fmt_` also offers ome-zarr)
+merge_fmt_ = click.option(
+    "-f",
+    "--fmt",
+    help="Output format.",
+    type=click.Choice(SUPPORTED_MERGE_FORMATS, case_sensitive=False),
+    default="ome-tiff",
+    show_default=True,
+    required=False,
+)
+
+
 @overwrite_
 @as_uint8_
-@fmt_
+@merge_fmt_
 @click.option(
     "-C",
     "--channel_ids",

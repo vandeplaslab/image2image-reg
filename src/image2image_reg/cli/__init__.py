@@ -18,6 +18,7 @@ from image2image_reg.cli.elastix import elastix
 from image2image_reg.cli.merge import merge
 from image2image_reg.cli.simple_valis import simple_valis
 from image2image_reg.cli.valis import valis
+from image2image_reg.workflows.valis import is_valis_enabled
 
 enable_compat()
 
@@ -49,18 +50,17 @@ enable_compat()
 @click.option(
     "--quiet",
     "-q",
-    "verbosity",
-    flag_value=0,
+    is_flag=True,
+    default=False,
     help="Minimal output - only errors and exceptions will be shown.",
 )
-@click.option("--debug", "verbosity", flag_value=0.5, help="Maximum output - all messages will be shown.")
+@click.option("--debug", is_flag=True, default=False, help="Maximum output - all messages will be shown.")
 @click.option(
     "--verbose",
     "-v",
-    "verbosity",
-    default=1,
+    default=0,
     count=True,
-    help="Verbose output. This is additive flag so `-vvv` will print `INFO` messages and -vvvv will print `DEBUG`"
+    help="Verbose output. This is additive flag so `-v` will print `DEBUG` messages and `-vv` will print `TRACE`"
     " information.",
 )
 @click.option(
@@ -72,11 +72,12 @@ enable_compat()
 )
 def cli(
     ctx: click.Context,
-    verbosity: float = 1,
+    quiet: bool = False,
+    debug: bool = False,
+    verbose: int = 0,
     no_color: bool = False,
     dev: bool = False,
     log: PathLike | None = None,
-    extra_args: tuple[str, ...] | None = None,
 ) -> None:
     """Launch registration app."""
     from koyo.faulthandler import install_segfault_handler
@@ -93,11 +94,15 @@ def cli(
                 click.echo("Developer mode is disabled in bundled app.")
                 dev = False
 
-        if dev:
+        # verbosity is multiplied by 10 to get the loguru level: 0=TRACE, 1=DEBUG, 2=INFO, 4=ERROR
+        if dev or debug or verbose >= 2:
             verbosity = 0
-        if verbosity is None:
+        elif verbose == 1:
             verbosity = 1
-        verbosity = min(0.2, verbosity) * 10
+        elif quiet:
+            verbosity = 4
+        else:
+            verbosity = 2
 
         set_logger(verbosity, no_color, log)
         logger.trace(f"Executed command: {sys.argv}")
@@ -115,9 +120,10 @@ def cli(
 
 
 cli.add_command(elastix, help_group="Registration")
-if valis:
+# Valis is disabled by default (see `is_valis_enabled`); the code is kept so it can be re-enabled.
+if valis and is_valis_enabled():
     cli.add_command(valis, help_group="Registration")
-if simple_valis:
+if simple_valis and is_valis_enabled():
     cli.add_command(simple_valis, help_group="Registration")
 cli.add_command(convert, help_group="Utility")
 cli.add_command(merge, help_group="Utility")

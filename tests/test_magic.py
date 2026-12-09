@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import cv2
@@ -10,6 +11,8 @@ import pytest
 import SimpleITK as sitk
 
 from image2image_reg.elastix.magic import (
+    _ERROR_LOW_CONFIDENCE,
+    _ERROR_NO_DETAIL,
     MAGIC_MAX_REGISTRATION_PIXELS,
     _resample_to_common_grid,
     estimate_translation,
@@ -105,12 +108,19 @@ def test_common_fft_grid_honors_pixel_cap() -> None:
 
 
 @pytest.mark.parametrize(
-    "moving_image,fixed_image",
+    "moving_image,fixed_image,message",
     [
-        (np.zeros((256, 256), dtype=np.float32), np.zeros((256, 256), dtype=np.float32)),
-        (
+        pytest.param(
+            np.zeros((256, 256), dtype=np.float32),
+            np.zeros((256, 256), dtype=np.float32),
+            _ERROR_NO_DETAIL,
+            id="flat images",
+        ),
+        pytest.param(
             np.random.default_rng(1).random((256, 256), dtype=np.float32),
             np.random.default_rng(2).random((256, 256), dtype=np.float32),
+            _ERROR_LOW_CONFIDENCE,
+            id="random images",
         ),
     ],
 )
@@ -118,6 +128,7 @@ def test_estimate_translation_rejects_ambiguous_images(
     monkeypatch: pytest.MonkeyPatch,
     moving_image: np.ndarray,
     fixed_image: np.ndarray,
+    message: str,
 ) -> None:
     """Reject flat and unrelated images instead of returning a speculative shift."""
     _install_fake_wrapper(monkeypatch, {"moving": moving_image, "fixed": fixed_image})
@@ -125,8 +136,5 @@ def test_estimate_translation_rejects_ambiguous_images(
     moving = Modality(name="moving", path="moving.tiff", preprocessing=preprocessing)
     fixed = Modality(name="fixed", path="fixed.tiff", preprocessing=preprocessing)
 
-    with pytest.raises(
-        ValueError,
-        match="Auto-translation estimation could not (find enough image detail|confidently estimate) ",
-    ):
+    with pytest.raises(ValueError, match=re.escape(message)):
         estimate_translation(moving, fixed, preprocessing, preprocessing)

@@ -12,10 +12,28 @@ from image2image_reg.elastix.registration_map import DEFAULT_REGISTRATION_PARAME
 
 def _elx_lineparser(
     line: str,
+    strict: bool = False,
 ) -> tuple[str, list[str]] | tuple[None, None]:
+    """Parse a single line of an elastix parameter file.
+
+    Parameters
+    ----------
+    line : str
+        Line of the file, e.g. `(Transform "EulerTransform")`.
+    strict : bool, optional
+        If True, a non-empty, non-comment line that is not a `(key value ...)` entry raises a `ValueError` instead
+        of being skipped, by default False.
+
+    Returns
+    -------
+    tuple
+        Parameter name and its values, or (None, None) for lines without a parameter.
+    """
     line = line.strip()
     if not line or line.startswith(("//", "#")):
         return None, None
+    if strict and not line.startswith("("):
+        raise ValueError(f"Malformed Elastix parameter line: {line}")
     if line.startswith("("):
         if not line.endswith(")"):
             raise ValueError(f"Malformed Elastix parameter line: {line}")
@@ -43,10 +61,10 @@ def _read_elastix_parameter_file(
 
 class _RegModelMeta(EnumMeta):
     def __getitem__(self, name):
-        if isinstance(name, str) and "-" in name:
-            name = name.replace("-", "_")
+        # only normalise the member name - file paths must be checked as given
+        member_name = name.replace("-", "_") if isinstance(name, str) else name
         try:
-            return super().__getitem__(name)
+            return super().__getitem__(member_name)
         except (TypeError, KeyError):
             if isinstance(name, (str, Path)) and Path(name).exists():
                 return _read_elastix_parameter_file(name)
@@ -108,9 +126,10 @@ class Registration(dict, Enum, metaclass=_RegModelMeta):
         """Create a Registration from a name."""
         if isinstance(name, Registration):
             return name
-        try:
-            return getattr(cls, name)
-        except AttributeError:
+        # look up members only (not other class attributes) and accept hyphenated names like `Registration[...]`
+        member = cls.__members__.get(name.replace("-", "_")) if isinstance(name, str) else None
+        if member is None:
             raise ValueError(
                 f"unrecognized registration parameter ({name}), please specify one of {[i.name for i in cls]}",
             )
+        return member

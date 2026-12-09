@@ -15,7 +15,7 @@ from loguru import logger
 from image2image_reg.constants import DEFAULT_MAX_REGISTRATION_PIXELS
 from image2image_reg.elastix.registration import Registration
 from image2image_reg.preprocessing.convert import itk_image_to_sitk_image, sitk_image_to_itk_image
-from image2image_reg.wrapper import normalize_max_registration_pixels
+from image2image_reg.wrapper import _resample_mask_to_image, normalize_max_registration_pixels
 
 if ty.TYPE_CHECKING:
     from image2image_reg.wrapper import ImageWrapper
@@ -92,15 +92,21 @@ def json_to_pmap_dict(json_file: str) -> dict[str, ty.Any]:
     return read_json_data(json_file)
 
 
-def _prepare_reg_models(reg_params: list[str | Registration | dict[str, list[str]]]) -> list[dict[str, list[str]]]:
+def _prepare_reg_models(
+    reg_params: list[str | Path | Registration | dict[str, list[str]]],
+) -> list[dict[str, list[str]]]:
     prepared_params = []
     for rp in reg_params:
         if isinstance(rp, Registration):
             prepared_params.append(rp.value)
-        elif isinstance(rp, str):
-            prepared_params.append(Registration[rp].value)
+        elif isinstance(rp, (str, Path)):
+            # preset name returns a `Registration`, a parameter file path returns a plain dict
+            params = Registration[rp]
+            prepared_params.append(params.value if isinstance(params, Registration) else params)
         elif isinstance(rp, dict):
             prepared_params.append(rp)
+        else:
+            raise TypeError(f"Unsupported registration parameter type: {type(rp)}")
     return prepared_params
 
 
@@ -139,14 +145,6 @@ def _cap_sitk_image(image: sitk.Image, max_registration_pixels: int | None) -> t
     factor = math.ceil(math.sqrt(n_pixels / max_registration_pixels))
     shrink_factors = [factor, factor, *([1] * (image.GetDimension() - 2))]
     return sitk.Shrink(image, shrink_factors), factor  # type: ignore[no-untyped-call]
-
-
-def _resample_mask_to_image(mask: sitk.Image | None, image: sitk.Image) -> sitk.Image | None:
-    """Resample a mask onto an image grid."""
-    if mask is None or mask.GetSize() == image.GetSize():
-        return mask
-    transform = sitk.Transform(image.GetDimension(), sitk.sitkIdentity)
-    return sitk.Resample(mask, image, transform, sitk.sitkNearestNeighbor, 0, mask.GetPixelID())
 
 
 def register_2d_images(

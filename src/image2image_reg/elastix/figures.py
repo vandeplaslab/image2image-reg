@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from contextlib import suppress
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from loguru import logger
 from natsort import natsorted
+
+from image2image_reg.elastix.registration import _elx_lineparser
 
 
 def read_elastix_iteration_data(iteration_txt: Path | str) -> dict[str, np.ndarray]:
@@ -80,22 +82,20 @@ def read_elastix_intermediate_transform_data(transform_txt: Path | str) -> dict[
     Returns
     -------
     elastix_transform_data: Dict[str,str]
-        Transform parameters for each transform in the sequence
+        Transform parameters for each transform in the sequence, values joined by a single space
 
     """
     elastix_transform_data = {}
-    with suppress(Exception):
+    try:
         with open(transform_txt) as f:
             transform_parameters = f.readlines()
 
         for param in transform_parameters:
-            if param[0] == "/":
-                continue
-            if param[0] == "\n":
-                continue
-            param = param.replace("(", "").replace(")", "").replace("\n", "").replace('"', "")
-            param_name, param_vals = param.split(" ", 1)
-            elastix_transform_data.update({param_name: param_vals})
+            param_name, param_vals = _elx_lineparser(param, strict=True)
+            if param_name is not None:
+                elastix_transform_data[param_name] = " ".join(param_vals)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Could not fully parse elastix transform file '{transform_txt}': {exc}")
     return elastix_transform_data
 
 

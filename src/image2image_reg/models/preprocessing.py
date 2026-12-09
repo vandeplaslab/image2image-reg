@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import typing as ty
 from enum import Enum
 from pathlib import Path
@@ -28,6 +29,15 @@ def _transform_custom_proc(
 ) -> dict[str, ty.Callable]:
     """Transform custom processing."""
     return {f"custom processing {str(idx + 1).zfill(2)}": proc for idx, proc in enumerate(custom_procs)}
+
+
+# aliases accepted for `image_type` (and the matching CLI pre-processing presets)
+IMAGE_TYPE_ALIASES: dict[str, ImageType] = {
+    "dark": ImageType.DARK,
+    "fluorescence": ImageType.DARK,
+    "light": ImageType.LIGHT,
+    "brightfield": ImageType.LIGHT,
+}
 
 
 class Preprocessing(BaseModel):
@@ -118,11 +128,9 @@ class Preprocessing(BaseModel):
     def _validate_image_type(cls, v) -> ImageType:
         if isinstance(v, str):
             v = v.lower()
-            if v in ["dark", "fluorescence"]:
-                v = "dark"
-            elif v in ["light", "brightfield"]:
-                v = "light"
-            v = ImageType(v.upper())
+            if v in IMAGE_TYPE_ALIASES:
+                return IMAGE_TYPE_ALIASES[v]
+            v = v.upper()
         return ImageType(v)
 
     @field_validator("flip", mode="before")
@@ -187,10 +195,9 @@ class Preprocessing(BaseModel):
     @field_validator("rotate_counter_clockwise", mode="before")
     @classmethod
     def _validate_rotate_counter_clockwise(cls, v):
-        if v == 360:
-            v = 0
-        if v > 360:
-            v = v % 360
+        # keep the sign so that negative (clockwise) rotations remain negative, e.g. -450 -> -90
+        if abs(v) >= 360:
+            v = math.fmod(v, 360)
         return v
 
     @field_serializer("affine", mode="plain")
@@ -206,7 +213,7 @@ class Preprocessing(BaseModel):
         return None
 
     @field_serializer("crop_bbox", "crop_polygon", "mask_bbox", "mask_polygon", mode="plain")
-    def _serialize_bbox_or_polygon(self, value) -> list | None:
+    def _serialize_bbox_or_polygon(self, value) -> dict | list | None:
         if value is not None and isinstance(value, (BoundingBox, Polygon)):
             return value.to_dict()
         return None
@@ -362,19 +369,26 @@ class Preprocessing(BaseModel):
 
     def select_channel(self, channel_id: int | None = None, channel_name: str | None = None) -> None:
         """Select a specific channel."""
-        if channel_name is not None and channel_name in self.channel_names:
+        if channel_name is not None and self.channel_names and channel_name in self.channel_names:
             channel_id = self.channel_names.index(channel_name)
         if channel_id is not None and isinstance(channel_id, int):
             self.channel_indices = [channel_id]
 
     def select_channels(self, channel_names: list[str]) -> None:
         """Select channels."""
+        if not self.channel_names:
+            return
         channel_indices = []
         for channel_name in channel_names:
             if channel_name in self.channel_names:
                 channel_indices.append(self.channel_names.index(channel_name))
         if channel_indices:
             self.channel_indices = channel_indices
+
+    @classmethod
+    def _preset(cls, valis: bool, **kwargs: ty.Any) -> Preprocessing:
+        """Create preprocessing, using the `I2RegPreprocessor` method when `valis` is True."""
+        return cls(method="I2RegPreprocessor" if valis else None, **kwargs)
 
     @classmethod
     def basic(
@@ -386,11 +400,11 @@ class Preprocessing(BaseModel):
         **kwargs: ty.Any,
     ) -> Preprocessing:
         """Basic image preprocessing."""
-        return cls(
+        return cls._preset(
+            valis,
             image_type=image_type,
             as_uint8=as_uint8,
             max_intensity_projection=max_intensity_projection,
-            method="I2RegPreprocessor" if valis else None,
             **kwargs,
         )
 
@@ -405,12 +419,12 @@ class Preprocessing(BaseModel):
         **kwargs: ty.Any,
     ) -> Preprocessing:
         """Basic image preprocessing."""
-        return cls(
+        return cls._preset(
+            valis,
             image_type=image_type,
             as_uint8=as_uint8,
             max_intensity_projection=max_intensity_projection,
             contrast_enhance=contrast_enhance,
-            method="I2RegPreprocessor" if valis else None,
             **kwargs,
         )
 
@@ -445,11 +459,11 @@ class Preprocessing(BaseModel):
                 kwargs["equalize_histogram"] = True
                 kwargs["contrast_enhance"] = False
 
-        return cls(
+        return cls._preset(
+            valis,
             image_type=image_type,
             as_uint8=as_uint8,
             max_intensity_projection=max_intensity_projection,
-            method="I2RegPreprocessor" if valis else None,
             **kwargs,
         )
 
@@ -466,11 +480,11 @@ class Preprocessing(BaseModel):
     ) -> Preprocessing:
         """Basic image preprocessing."""
         _, kwargs = update_kwargs_on_channel_names(["dapi"], **kwargs)
-        return cls(
+        return cls._preset(
+            valis,
             image_type=image_type,
             as_uint8=as_uint8,
             max_intensity_projection=max_intensity_projection,
-            method="I2RegPreprocessor" if valis else None,
             equalize_histogram=equalize_histogram,
             contrast_enhance=contrast_enhance,
             **kwargs,
@@ -487,12 +501,12 @@ class Preprocessing(BaseModel):
         **kwargs: ty.Any,
     ) -> Preprocessing:
         """Basic image preprocessing."""
-        return cls(
+        return cls._preset(
+            valis,
             image_type=image_type,
             as_uint8=as_uint8,
             max_intensity_projection=max_intensity_projection,
             invert_intensity=invert_intensity,
-            method="I2RegPreprocessor" if valis else None,
             **kwargs,
         )
 
@@ -506,13 +520,13 @@ class Preprocessing(BaseModel):
         invert_intensity: bool = True,
         **kwargs: ty.Any,
     ) -> Preprocessing:
-        """Basic image preprocessing."""
-        return cls(
+        """H&E image preprocessing (same as `brightfield`)."""
+        return cls.brightfield(
+            valis=valis,
             image_type=image_type,
             as_uint8=as_uint8,
             max_intensity_projection=max_intensity_projection,
             invert_intensity=invert_intensity,
-            method="I2RegPreprocessor" if valis else None,
             **kwargs,
         )
 
@@ -528,12 +542,12 @@ class Preprocessing(BaseModel):
         **kwargs: ty.Any,
     ) -> Preprocessing:
         """Basic image preprocessing."""
-        return cls(
+        return cls._preset(
+            valis,
             image_type=image_type,
             as_uint8=as_uint8,
             max_intensity_projection=max_intensity_projection,
             invert_intensity=invert_intensity,
             equalize_histogram=equalize_histogram,
-            method="I2RegPreprocessor" if valis else None,
             **kwargs,
         )

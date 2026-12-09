@@ -8,6 +8,7 @@ Depended on by: image2image (imported, undeclared: image2image-io, ionglow)
 
 ## Key abstractions
 - `workflows/elastix.ElastixReg`, `workflows/valis.ValisReg` (base `workflows/_base.Workflow`)
+- Valis is disabled by default: `ValisReg` raises and the valis CLI commands are hidden unless `I2REG_ENABLE_VALIS=1`
 - `models/` — `Modality`, `Preprocessing`, `Export`, `BoundingBox` / `Polygon`
 - `elastix/registration.Registration` — parameter-model enum; `elastix/transform_sequence` (`Transform`, `TransformSequence`)
 - `preprocessing/` — `Preprocessor` steps and `workflow.Workflow`

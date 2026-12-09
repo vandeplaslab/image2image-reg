@@ -38,7 +38,7 @@ class Modality(BaseModel):
     export: Export | None = None
     channel_names: list[str] | None = None
     channel_colors: list[str] | None = None
-    pixel_size: float = 1.0
+    pixel_size: float = Field(1.0, gt=0)
     output_pixel_size: tuple[float, float] | None = None
     reader_kws: dict[str, ty.Any] | None = Field(None)
 
@@ -53,13 +53,15 @@ class Modality(BaseModel):
     @field_validator("output_pixel_size", mode="before")
     @classmethod
     def _validate_output_pixel_size(cls, value) -> tuple[float, float] | None:
-        if isinstance(value, (tuple, list)):
+        if value is None:
+            return None
+        if isinstance(value, (tuple, list, np.ndarray)):
             if len(value) != 2:
                 raise ValueError("output_pixel_size should be a tuple of 2 floats")
             return float(value[0]), float(value[1])
         if isinstance(value, (int, float)):
             return float(value), float(value)
-        return None
+        raise ValueError(f"output_pixel_size should be a float or a tuple of 2 floats, got {type(value).__name__}")
 
     def to_dict(
         self,

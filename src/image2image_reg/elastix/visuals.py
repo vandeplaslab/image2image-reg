@@ -252,7 +252,6 @@ def draw_workflow(
                 annotation_clip=False,
             )
 
-    source, targets = None, None
     for source, targets in workflow.registration_paths.items():
         src_color = g.nodes[source]["color"]
         cstyle = g.nodes[source]["cstyle"]
@@ -276,7 +275,7 @@ def draw_workflow(
             },
             annotation_clip=False,
         )
-    if source and targets:
+        # draw 'through' arrows for every registration path, not only the last one
         path_targets = nx.algorithms.shortest_path(g, source, targets[-1])[1:]
         legend["direct modality"] = {"color": "white", "ls": "solid"}
         if len(path_targets) > 1:

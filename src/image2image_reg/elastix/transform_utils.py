@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import typing as ty
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -14,7 +15,7 @@ import SimpleITK as sitk
 
 from image2image_reg.constants import ELX_TO_ITK_INTERPOLATORS
 from image2image_reg.elastix.registration_utils import json_to_pmap_dict
-from image2image_reg.elastix.transform_sequence import Transform
+from image2image_reg.elastix.transform_sequence import Transform, build_resampler, compose_itk_transforms
 from image2image_reg.elastix.transformation_map import BASE_AFFINE_TRANSFORM, BASE_RIGID_TRANSFORM
 from image2image_reg.preprocessing.convert import itk_image_to_sitk_image, sitk_image_to_itk_image
 
@@ -52,34 +53,10 @@ def compute_affine_bound(
     spacing: float = 1,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
     """Compute affine bounds."""
-    w, h = shape
-    # w = w * spacing
-    # h = h * spacing
-    # # Top-left, Top-right, Bottom-left, Bottom-right
-    # corners = np.array(
-    #     [
-    #         [0, 0, 1],  # Adding 1 for homogeneous coordinates (x, y, 1)
-    #         [w, 0, 1],
-    #         [0, h, 1],
-    #         [w, h, 1],
-    #     ]
-    # )
-    # # Apply affine transformation to corners
-    # transformed_corners = np.dot(corners, affine.T)  # Transpose matrix to match shapes
-    #
-    # # Extracting x and y coordinates
-    # x_coords, y_coords = transformed_corners[:, 0], transformed_corners[:, 1]
-    #
-    # # Calculate bounds
-    # min_x, max_x = np.min(x_coords), np.max(x_coords)
-    # min_y, max_y = np.min(y_coords), np.max(y_coords)
-    #
-    # # Calculate new  width and height
-    # new_width = max(w, int(math.ceil(max_x - min_x)))
-    # new_height = max(h, int(math.ceil(max_y - min_y)))
+    w, h = shape  # (width, height)
 
     angle = calculate_rotation_angle(affine)
-    new_width, new_height = compute_rotation_bounds(shape, angle)
+    new_width, new_height = compute_rotation_bounds((h, w), angle)  # expects (height, width)
     new_width = max(w, new_width)
     new_height = max(h, new_height)
 
@@ -165,11 +142,6 @@ def affine_to_itk_affine(
     (bound_w, bound_h), (_origin_x, _origin_y) = compute_affine_bound(image_shape, affine, spacing)  # width, height
 
     # calculate rotation center point
-    # center_of_rot = calculate_center_of_rotation(affine, image_shape, (spacing, spacing))
-    # center_of_rot = center_of_rot[0] * spacing, center_of_rot[0] * spacing
-    # w, h = image_shape
-    # center_of_rot = ((w - 1) / 2, (h - 1) / 2)
-    # tform["CenterOfRotationPoint"] = [str(center_of_rot[0]), str(center_of_rot[1])]
 
     # adjust for pixel spacing
     tform["Size"] = [str(math.ceil(bound_w)), str(math.ceil(bound_h))]
@@ -210,12 +182,6 @@ def affine_to_itk_affine2(
     (bound_w, bound_h), (_origin_x, _origin_y) = compute_affine_bound(image_shape, affine, spacing)  # width, height
 
     # calculate rotation center point
-    # center_of_rot = calculate_center_of_rotation(affine, image_shape, (spacing, spacing))
-    # center_of_rot = image.TransformContinuousIndexToPhysicalPoint(
-    #     ((bound_w - 1) / 2, (bound_h - 1) / 2),
-    # )  # type: ignore[no-untyped-call]
-    # w, h = image_shape
-    # center_of_rot = ((w - 1) / 2, (h - 1) / 2)
     (rot_x_phy, rot_y_phy) = ((bound_w - 1) / 2, (bound_h - 1) / 2)
     tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
 
@@ -287,16 +253,6 @@ def transform_2d_image_itkelx(
 
         # TODO: add mask cropping here later
 
-        #     print("mask cropping")
-        #     tmap = sitk.ReadParameterFile(transformation_maps[0])
-        #     x_min = int(float(tmap["MinimumX"][0]))
-        #     x_max = int(float(tmap["MaximumX"][0]))
-        #     y_min = int(float(tmap["MinimumY"][0]))
-        #     y_max = int(float(tmap["MaximumY"][0]))
-        #     image = image[x_min:x_max, y_min:y_max]
-        #     origin = np.repeat(0, len(image.GetSize()))
-        #     image.SetOrigin(tuple([int(i) for i in origin]))
-
         # else:
         transform_pobj = itk.ParameterObject.New()
         for idx, tmap in enumerate(transformation_maps):
@@ -314,13 +270,6 @@ def transform_2d_image_itkelx(
         tfx.LogToFileOff()
     else:
         tfx = None
-
-    # if tfx is None:
-    #     xy_final_size = np.array(image.GetSize(), dtype=np.uint32)
-    # else:
-    #     xy_final_size = np.array(
-    #         transformation_maps[-1]["Size"], dtype=np.uint32
-    #     )
 
     if writer == "sitk" or writer is None:
         return transform_image_itkelx_to_sitk(image, tfx)
@@ -441,6 +390,44 @@ def compute_rotation_bounds(shape: tuple[int, int], angle_deg: float = 0) -> tup
     return bound_w, bound_h
 
 
+@contextmanager
+def _spaced_bounds(
+    image: sitk.Image,
+    spacing: float,
+    base_transform: dict,
+    angle_deg: float = 0,
+) -> ty.Iterator[tuple[dict, float, float, tuple[float, float]]]:
+    """Shared setup of the transform generators.
+
+    Temporarily sets isotropic `spacing` on `image` (the caller's spacing is restored on exit) and yields a copy of
+    `base_transform` with "Spacing" set, the (width, height) in pixels of the image rotated by `angle_deg` and the
+    physical position of the centre of those bounds.
+
+    Parameters
+    ----------
+    image : sitk.Image
+        Image the transform is generated for.
+    spacing : float
+        Physical spacing of the image.
+    base_transform : dict
+        Elastix transform template, e.g. `BASE_RIGID_TRANSFORM`.
+    angle_deg : float
+        Rotation angle in degrees used to compute the bounds.
+    """
+    tform = deepcopy(base_transform)
+    tform["Spacing"] = [str(spacing), str(spacing)]
+    original_spacing = image.GetSpacing()
+    image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
+    try:
+        bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=angle_deg)
+        center_phy = image.TransformContinuousIndexToPhysicalPoint(
+            ((bound_w - 1) / 2, (bound_h - 1) / 2),
+        )  # type: ignore[no-untyped-call]
+        yield tform, bound_w, bound_h, center_phy
+    finally:
+        image.SetSpacing(original_spacing)  # type: ignore[no-untyped-call]
+
+
 def generate_rigid_rotation_transform(image: sitk.Image, spacing: float, angle_deg: float) -> dict:
     """Generate a SimpleElastix transformation parameter Map to rotate image by angle.
 
@@ -457,80 +444,22 @@ def generate_rigid_rotation_transform(image: sitk.Image, spacing: float, angle_d
     -------
     SimpleITK.ParameterMap of rotation transformation (EulerTransform)
     """
-    tform = deepcopy(BASE_RIGID_TRANSFORM)
-    image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
-    bound_w_px, bound_h_px = compute_rotation_bounds_for_image(image, angle_deg=angle_deg)
-    # calculate rotation center point
-    (rot_x_phy, rot_y_phy) = image.TransformContinuousIndexToPhysicalPoint(
-        ((bound_w_px - 1) / 2, (bound_h_px - 1) / 2),
-    )  # type: ignore[no-untyped-call]
+    with _spaced_bounds(image, spacing, BASE_RIGID_TRANSFORM, angle_deg) as (tform, bound_w_px, bound_h_px, rot_phy):
+        rot_x_phy, rot_y_phy = rot_phy
+        size = image.GetSize()
+        c_x, c_y = (size[0] - 1) / 2, (size[1] - 1) / 2  # type: ignore[no-untyped-call]
+        c_x_phy, c_y_phy = image.TransformContinuousIndexToPhysicalPoint((c_x, c_y))  # type: ignore[no-untyped-call]
+        translation_x_phy = rot_x_phy - c_x_phy
+        translation_y_phy = rot_y_phy - c_y_phy
 
-    size = image.GetSize()
-    c_x, c_y = (size[0] - 1) / 2, (size[1] - 1) / 2  # type: ignore[no-untyped-call]
-    c_x_phy, c_y_phy = image.TransformContinuousIndexToPhysicalPoint((c_x, c_y))  # type: ignore[no-untyped-call]
-    translation_x_phy = rot_x_phy - c_x_phy
-    translation_y_phy = rot_y_phy - c_y_phy
-
-    tform["Spacing"] = [str(spacing), str(spacing)]
-    tform["Size"] = [str(math.ceil(bound_w_px)), str(math.ceil(bound_h_px))]
-    tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
-    tform["TransformParameters"] = [
-        str(np.radians(angle_deg)),
-        str(-1 * translation_x_phy),
-        str(-1 * translation_y_phy),
-    ]
+        tform["Size"] = [str(math.ceil(bound_w_px)), str(math.ceil(bound_h_px))]
+        tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
+        tform["TransformParameters"] = [
+            str(np.radians(angle_deg)),
+            str(-1 * translation_x_phy),
+            str(-1 * translation_y_phy),
+        ]
     return tform
-
-
-# def generate_rigid_translation_transform(
-#     image: sitk.Image,
-#     spacing: float,
-#     translation_x_phy: float,
-#     translation_y_phy: float,
-#     size_x_phy: int,
-#     size_y_phy: int,
-# ) -> dict:
-#     """Generate a SimpleElastix transformation parameter Map to translate and crop an image.
-#
-#     Parameters
-#     ----------
-#     image : sitk.Image
-#         The input image.
-#     spacing : float
-#         The desired spacing of the output image.
-#     translation_x_phy : float
-#         The translation in the x-direction in physical units.
-#     translation_y_phy : float
-#         The translation in the y-direction in physical units.
-#     size_x_phy : int
-#         The width of the output image in physical units.
-#     size_y_phy : int
-#         The height of the output image in physical units.
-#
-#     Returns
-#     -------
-#     dict
-#         SimpleITK.ParameterMap of translation transformation (EulerTransform)
-#     """
-#     tform = deepcopy(BASE_RIGID_TRANSFORM)
-#     inv_spacing = 1 / spacing
-#     image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
-#     bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=0)
-#
-#     (rot_x_phy, rot_y_phy) = image.TransformContinuousIndexToPhysicalPoint(
-#         ((bound_w - 1) / 2, (bound_h - 1) / 2),
-#     )  # type: ignore[no-untyped-call]
-#     size_x_px, size_y_px = size_x_phy * inv_spacing, size_y_phy * inv_spacing
-#
-#     tform["Spacing"] = [str(spacing), str(spacing)]
-#     tform["Size"] = [str(math.ceil(size_x_px)), str(math.ceil(size_y_px))]
-#     tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
-#     tform["TransformParameters"] = [
-#         str(0),
-#         str(translation_x_phy - size_x_phy / 2),
-#         str(translation_y_phy - size_y_phy / 2),
-#     ]
-#     return tform  # Corrected return variable
 
 
 def generate_rigid_translation_transform(
@@ -547,20 +476,14 @@ def generate_rigid_translation_transform(
     -------
     SimpleITK.ParameterMap of rotation transformation (EulerTransform)
     """
-    tform = deepcopy(BASE_RIGID_TRANSFORM)
     inv_spacing = 1 / spacing
-    image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
-    bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=0)
+    with _spaced_bounds(image, spacing, BASE_RIGID_TRANSFORM) as (tform, _bound_w, _bound_h, rot_phy):
+        rot_x_phy, rot_y_phy = rot_phy
+        size_x_px, size_y_px = size_x_phy * inv_spacing, size_y_phy * inv_spacing
 
-    (rot_x_phy, rot_y_phy) = image.TransformContinuousIndexToPhysicalPoint(
-        ((bound_w - 1) / 2, (bound_h - 1) / 2),
-    )  # type: ignore[no-untyped-call]
-    size_x_px, size_y_px = size_x_phy * inv_spacing, size_y_phy * inv_spacing
-
-    tform["Spacing"] = [str(spacing), str(spacing)]
-    tform["Size"] = [str(math.ceil(size_x_px)), str(math.ceil(size_y_px))]
-    tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
-    tform["TransformParameters"] = [str(0), str(int(translation_x_phy)), str(int(translation_y_phy))]
+        tform["Size"] = [str(math.ceil(size_x_px)), str(math.ceil(size_y_px))]
+        tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
+        tform["TransformParameters"] = [str(0), str(int(translation_x_phy)), str(int(translation_y_phy))]
     return tform
 
 
@@ -593,45 +516,6 @@ def generate_rigid_translation_transform_alt4(
     tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
     tform["TransformParameters"] = [str(0), str(int(translation_x_phy)), str(int(translation_y_phy))]
     return tform
-
-
-# def generate_rigid_translation_transform(
-#     image: sitk.Image,
-#     spacing: float,
-#     translation_x_phy: float,
-#     translation_y_phy: float,
-#     size_x_phy: int,
-#     size_y_phy: int,
-# ) -> dict:
-#     """Generate a SimpleElastix transformation parameter Map to rotate image by angle.
-#
-#     Returns
-#     -------
-#     SimpleITK.ParameterMap of rotation transformation (EulerTransform)
-#     """
-#     tform = deepcopy(BASE_RIGID_TRANSFORM)
-#     image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
-#     bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=0)
-#
-#     (rot_x_phy, rot_y_phy) = image.TransformContinuousIndexToPhysicalPoint(
-#         ((bound_w - 1) / 2, (bound_h - 1) / 2),
-#     )  # type: ignore[no-untyped-call]
-#     (size_x_px, size_y_px) = image.TransformPhysicalPointToContinuousIndex((float(size_x_phy), float(size_y_phy)))
-#     size_x_px, size_y_px = size_x_phy, size_y_px
-#     (translation_x_phy, translation_y_phy) = image.TransformPhysicalPointToContinuousIndex(
-#         (float(translation_x_phy), float(translation_y_phy))
-#     )
-#     (size_x_phy, size_y_phy) = image.TransformContinuousIndexToPhysicalPoint((float(size_x_px), float(size_y_px)))
-#
-#     tform["Spacing"] = [str(spacing), str(spacing)]
-#     tform["Size"] = [str(math.ceil(size_x_px)), str(math.ceil(size_y_px))]
-#     tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
-#     tform["TransformParameters"] = [
-#         str(0),
-#         str(int(translation_x_phy + size_x_phy)),
-#         str(int(translation_y_phy + size_y_phy)),
-#     ]
-#     return tform
 
 
 def generate_rigid_translation_transform_alt3(
@@ -731,41 +615,27 @@ def generate_rigid_translation_transform_alt(
     SimpleITK.ParameterMap of rotation transformation (EulerTransform)
     """
     w, h = image.GetSize()  # type: ignore[no-untyped-call]
-    tform = deepcopy(BASE_RIGID_TRANSFORM)
-    image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
-    bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=0)
+    with _spaced_bounds(image, spacing, BASE_RIGID_TRANSFORM) as (tform, _bound_w, _bound_h, rot_phy):
+        rot_x_phy, rot_y_phy = rot_phy
+        (translation_x, translation_y) = image.TransformPhysicalPointToContinuousIndex(
+            (translation_x_phy, translation_y_phy),
+        )  # type: ignore[no-untyped-call]
 
-    (rot_x_phy, rot_y_phy) = image.TransformContinuousIndexToPhysicalPoint(
-        ((bound_w - 1) / 2, (bound_h - 1) / 2),
-    )  # type: ignore[no-untyped-call]
-    (translation_x, translation_y) = image.TransformPhysicalPointToContinuousIndex(
-        (translation_x_phy, translation_y_phy),
-    )  # type: ignore[no-untyped-call]
-    # (
-    #     translation_x_phy,
-    #     translation_y_phy,
-    # ) = image.TransformContinuousIndexToPhysicalPoint(
-    #     (float(translation_x), float(translation_y)),
-    # )  # type: ignore[no-untyped-call]
-    # translation_x_phy, translation_y_phy = translation_x, translation_y
-    # c_x, c_y = (image.GetSize()[0] - 1) / 2, (image.GetSize()[1] - 1) / 2
+        # print("X", w, translation_x, bound_w)
+        # print("Y", h, translation_y, bound_h)
+        w = int(math.ceil(w - translation_x) * 1)
+        h = int(math.ceil(h - translation_y) * 1)
+        # w = int(math.ceil(max(w - translation_x, bound_w)) * 1)
+        # h = int(math.ceil(max(h - translation_y, bound_h)) * 1)
 
-    # print("X", w, translation_x, bound_w)
-    # print("Y", h, translation_y, bound_h)
-    w = int(math.ceil(w - translation_x) * 1)
-    h = int(math.ceil(h - translation_y) * 1)
-    # w = int(math.ceil(max(w - translation_x, bound_w)) * 1)
-    # h = int(math.ceil(max(h - translation_y, bound_h)) * 1)
-
-    tform["Spacing"] = [str(spacing), str(spacing)]
-    tform["Size"] = [str(w), str(h)]
-    # tform["Origin"] = [str(int(w // 2)), str(int(h // 2))]
-    tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
-    tform["TransformParameters"] = [
-        str(0),
-        str(translation_x_phy),
-        str(translation_y_phy),
-    ]
+        tform["Size"] = [str(w), str(h)]
+        # tform["Origin"] = [str(int(w // 2)), str(int(h // 2))]
+        tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
+        tform["TransformParameters"] = [
+            str(0),
+            str(translation_x_phy),
+            str(translation_y_phy),
+        ]
     return tform
 
 
@@ -794,31 +664,25 @@ def generate_affine_flip_transform(image: sitk.Image, spacing: float, flip: str 
     SimpleITK.ParameterMap of flipping transformation (AffineTransform)
 
     """
-    tform = deepcopy(BASE_AFFINE_TRANSFORM)
-    image.SetSpacing((spacing, spacing))
-    bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=0)
-    (rot_x_phy, rot_y_phy) = image.TransformContinuousIndexToPhysicalPoint(((bound_w - 1) / 2, (bound_h - 1) / 2))
+    if flip not in ("h", "v"):
+        raise ValueError(f"Invalid flip value: {flip!r} - use 'h' or 'v'.")
+    with _spaced_bounds(image, spacing, BASE_AFFINE_TRANSFORM) as (tform, bound_w, bound_h, rot_phy):
+        rot_x_phy, rot_y_phy = rot_phy
+        tform["Size"] = [str(int(bound_w)), str(int(bound_h))]
 
-    tform["Spacing"] = [str(spacing), str(spacing)]
-    tform["Size"] = [str(int(bound_w)), str(int(bound_h))]
+        tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
+        if flip == "h":
+            tform_params = ["-1", "0", "0", "1", "0", "0"]
+        elif flip == "v":
+            tform_params = ["1", "0", "0", "-1", "0", "0"]
 
-    tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
-    if flip == "h":
-        tform_params = ["-1", "0", "0", "1", "0", "0"]
-    elif flip == "v":
-        tform_params = ["1", "0", "0", "-1", "0", "0"]
-
-    tform["TransformParameters"] = tform_params
-
+        tform["TransformParameters"] = tform_params
     return tform
 
 
 def make_composite_itk(itk_transforms: list[Transform]) -> sitk.CompositeTransform:
     """Make composite transform."""
-    itk_composite = sitk.CompositeTransform(2)  # type: ignore[no-untyped-call]
-    for t in itk_transforms:
-        itk_composite.AddTransform(t.itk_transform)  # type: ignore[no-untyped-call]
-    return itk_composite
+    return compose_itk_transforms(t.itk_transform for t in itk_transforms)
 
 
 def collate_wsireg_transforms(parameter_data):
@@ -859,17 +723,15 @@ def wsireg_transforms_to_itk_composite(parameter_data):
     return composite_tform, reg_transforms
 
 
-def prepare_wsireg_transform_data(transform_data: str | dict | None) -> tuple:
+def prepare_wsireg_transform_data(transform_data: str | dict) -> tuple:
     """Prepare WsiReg transform data."""
+    if transform_data is None:
+        raise ValueError("Transform data must be a path or a dict, not None.")
     if isinstance(transform_data, str):
         transform_data = json_to_pmap_dict(transform_data)
 
-    if transform_data is not None:
-        (
-            composite_transform,
-            itk_transforms,
-        ) = wsireg_transforms_to_itk_composite(transform_data)
-        final_tform = itk_transforms[-1]
+    composite_transform, itk_transforms = wsireg_transforms_to_itk_composite(transform_data)
+    final_tform = itk_transforms[-1]
     return composite_transform, itk_transforms, final_tform
 
 
@@ -885,16 +747,8 @@ def identity_elx_transform(
 
 
 def wsireg_transforms_to_resampler(final_tform: Transform) -> sitk.ResampleImageFilter:
-    """Create resmapler."""
-    resampler = sitk.ResampleImageFilter()
-    resampler.SetOutputOrigin(final_tform.output_origin)
-    resampler.SetSize(final_tform.output_size)
-    resampler.SetOutputDirection(final_tform.output_direction)
-    resampler.SetOutputSpacing(final_tform.output_spacing)
-
-    interpolator = ELX_TO_ITK_INTERPOLATORS.get(final_tform.resample_interpolator)
-    resampler.SetInterpolator(interpolator)
-    return resampler
+    """Create resampler."""
+    return build_resampler(final_tform)
 
 
 def sitk_transform_image(image: sitk.Image, final_tform: Transform, composite_transform: Transform) -> sitk.Image:
