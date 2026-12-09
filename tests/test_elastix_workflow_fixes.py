@@ -384,3 +384,11 @@ def test_rename_swap_moves_files_without_overwriting(tmp_path):
     _move_files([(tmp_path / "a.txt", tmp_path / "b.txt"), (tmp_path / "b.txt", tmp_path / "a.txt")])
     assert (tmp_path / "a.txt").read_text() == "b"
     assert (tmp_path / "b.txt").read_text() == "a"
+
+
+def test_prepare_transform_without_loaded_transforms_raises_clear_error(tmp_path, images):
+    """A registration path whose transforms were never loaded (quick load / not run) must say so."""
+    obj = _make_project(tmp_path, images)
+    obj.add_registration_path("a", "b", transform=["rigid"])
+    with pytest.raises(ValueError, match="No registration transforms for 'a'"):
+        obj._prepare_transform("a")

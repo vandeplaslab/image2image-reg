@@ -1856,6 +1856,11 @@ class ElastixReg(Workflow):
         rename: bool = False,
     ) -> tuple[Modality, TransformSequence, Path]:
         final_modality_key = self.registration_paths[edge_key][-1]
+        if "full-transform-seq" not in self.transformations.get(edge_key, {}):
+            raise ValueError(
+                f"No registration transforms for '{edge_key}'. Run `register()` first, or load the project without"
+                f" `quick=True`."
+            )
         transform_seq = self.transformations[edge_key]["full-transform-seq"].copy()
 
         # modality_key = None
