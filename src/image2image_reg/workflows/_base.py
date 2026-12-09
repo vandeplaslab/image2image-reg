@@ -23,6 +23,13 @@ if ty.TYPE_CHECKING:
     from image2image_reg.wrapper import ImageWrapper
 
 
+# tree characters used by `print_summary`
+_TREE = ("└──", "│  ", "├──", "   ")
+# supported attachment file extensions
+GEOJSON_SUFFIXES: tuple[str, ...] = (".json", ".geojson")
+POINTS_SUFFIXES: tuple[str, ...] = (".csv", ".txt", ".tsv", ".parquet")
+
+
 def _require_config_keys(config: dict[str, ty.Any], keys: tuple[str, ...], description: str) -> None:
     """Validate required keys in a loaded configuration dictionary."""
     for key in keys:
@@ -44,6 +51,7 @@ class Workflow:
     """Base class for all workflows."""
 
     CONFIG_NAME: str
+    REGISTERED_CONFIG_NAME: str | None = None
     EXTENSION: str
 
     log_file: Path | None = None
@@ -105,17 +113,123 @@ class Workflow:
         raise NotImplementedError("Must implement method")
 
     @classmethod
-    def from_path(cls, path: PathLike, on_error: OnError = "raise") -> Workflow:
-        """Initialize based on the project path."""
+    def from_path(cls, path: PathLike, on_error: OnError = "raise", **kwargs: ty.Any) -> ty.Self:
+        """Initialize based on the project path.
+
+        Parameters
+        ----------
+        path : PathLike
+            Path to the project directory or to one of its configuration files.
+        on_error : OnError
+            How to handle missing modality paths when restoring the project.
+        **kwargs
+            Extra keyword arguments forwarded to `_load_project` (e.g. `quick` for `ElastixReg`).
+        """
+        from koyo.json import read_json_data
+
+        path = Path(path)
+        if not path.exists():
+            raise ValueError(f"Path does not exist ({path}).")
+        if path.is_file() and path.name in (cls.CONFIG_NAME, cls.REGISTERED_CONFIG_NAME):
+            path = path.parent
+        if not path.is_dir():
+            raise ValueError("Path is not a directory.")
+        config_path = path / cls.CONFIG_NAME
+        if path.suffix != cls.EXTENSION and not config_path.exists():
+            raise ValueError(f"Path is not a valid {cls.__name__} project.")
+
+        with MeasureTimer() as timer:
+            config: dict = read_json_data(config_path) if config_path.exists() else {}
+            if config:
+                config = cls._update_config_on_load(config, path)
+            obj = cls(project_dir=path, **config)
+            obj._load_project(config_path.exists(), on_error=on_error, **kwargs)
+        logger.trace(f"Restored from config in {timer()}")
+        return obj
+
+    @classmethod
+    def _update_config_on_load(cls, config: dict, path: Path) -> dict:
+        """Fill in missing or legacy keys of a configuration read by `from_path`."""
+        if "name" not in config:
+            config["name"] = path.stem
+        return config
+
+    def _load_project(self, has_config: bool, on_error: OnError = "raise", **kwargs: ty.Any) -> None:
+        """Restore project state after `from_path` created the instance."""
         raise NotImplementedError("Must implement method")
 
     def print_summary(self, func: ty.Callable = logger.info) -> None:
         """Print summary about the project."""
         raise NotImplementedError("Must implement method")
 
+    def _print_summary_header(self, func: ty.Callable) -> None:
+        """Print the project name, directory and merge flag."""
+        func(f"Project name: {self.name}")
+        func(f"Project directory: {self.project_dir}")
+        func(f"Merging images: {self.merge_images}")
+
+    def _print_summary_modalities(self, func: ty.Callable) -> None:
+        """Print information about the specified modalities."""
+        elbow, pipe, tee, blank = _TREE
+        func(f"Number of modalities: {len(self.modalities)}")
+        n = len(self.modalities) - 1
+        for i, modality in enumerate(self.modalities.values()):
+            func(f" {elbow if i == n else tee}{modality.name} ({modality.path})")
+            func(f" {pipe if i != n else blank}{tee}Preprocessing: {modality.preprocessing is not None}")
+            func(f" {pipe if i != n else blank}{elbow}Export: {modality.export}")
+
+    def _print_summary_attachments_and_merge(self, func: ty.Callable) -> None:
+        """Print information about attachment images, shapes, points and merge modalities."""
+        elbow, pipe, tee, blank = _TREE
+        func(f"Number of attachment images: {len(self.attachment_images)}")
+        n = len(self.attachment_images) - 1
+        for i, (name, attach_to) in enumerate(self.attachment_images.items()):
+            func(f" {elbow if i == n else tee}{name} ({attach_to})")
+
+        for kind, attachments in (("shapes", self.attachment_shapes), ("points", self.attachment_points)):
+            func(f"Number of attachment {kind}: {len(attachments)}")
+            n = len(attachments) - 1
+            for i, (name, attachment) in enumerate(attachments.items()):
+                func(f" {elbow if i == n else tee}{name}")
+                func(f" {pipe if i != n else blank}{tee}Attached to: {attachment['attach_to']}")
+                func(f" {pipe if i != n else blank}{tee}Pixel size: {attachment['pixel_size']}")
+                nn = len(attachment["files"]) - 1
+                for j, file in enumerate(attachment["files"]):
+                    func(f" {pipe if i != n else blank}{tee if j != nn else elbow}File: {file}")
+
+        func(f"Number of merge modalities: {len(self.merge_modalities)}")
+        n = len(self.merge_modalities) - 1
+        for i, (name, merge_modalities) in enumerate(self.merge_modalities.items()):
+            func(f" {elbow if i == n else tee}{name} ({merge_modalities})")
+
     def validate(self, allow_not_registered: bool = True, require_paths: bool = False) -> tuple[bool, list[str]]:
         """Perform several checks on the project."""
         raise NotImplementedError("Must implement method")
+
+    def _validate_modality_paths(self) -> list[str]:
+        """Check that modalities were added and that their paths exist, logging each result."""
+        errors = []
+        if not self.modalities:
+            errors.append("❌ No modalities have been added.")
+            logger.error(errors[-1])
+        for modality in self.modalities.values():
+            if isinstance(modality.path, (str, Path)) and not Path(modality.path).exists():
+                errors.append(f"❌ Modality '{modality.name}' path '{modality.path}' does not exist.")
+                logger.error(errors[-1])
+            else:
+                logger.success(f"✅ Modality '{modality.name}' exist.")
+        return errors
+
+    @staticmethod
+    def _finalize_validation(errors: list[str]) -> tuple[bool, list[str]]:
+        """Log the overall validation result and return `(is_valid, errors)`."""
+        is_valid = not errors
+        if not is_valid:
+            errors.append("❌ Project configuration is invalid.")
+            logger.error(errors[-1])
+        else:
+            logger.success("✅ Project configuration is valid.")
+        return is_valid, errors
 
     def preview(self, **kwargs: ty.Any) -> None:
         """Preview registration."""
@@ -131,9 +245,41 @@ class Workflow:
     def _get_config(self, **kwargs: ty.Any) -> dict:
         raise NotImplementedError("Must implement method")
 
-    def save(self, **kwargs: ty.Any) -> Path:
-        """Save configuration to file."""
-        raise NotImplementedError("Must implement method")
+    def _get_modalities_config(self) -> dict[str, dict]:
+        """Return serialized modalities keyed by their name."""
+        return {modality.name: modality.to_dict() for modality in self.modalities.values()}
+
+    def _get_attachment_and_merge_config(self) -> dict[str, ty.Any]:
+        """Return the serialized attachments and merge settings (empty collections are stored as None)."""
+        return {
+            "attachment_shapes": self.attachment_shapes or None,
+            "attachment_points": self.attachment_points or None,
+            "attachment_images": self.attachment_images or None,
+            "merge": self.merge_images,
+            "merge_images": self.merge_modalities or None,
+        }
+
+    def save(self, registered: bool = False, auto: bool = False, **kwargs: ty.Any) -> Path:
+        """Save configuration to file.
+
+        Parameters
+        ----------
+        registered : bool
+            Save the registered configuration (`REGISTERED_CONFIG_NAME`) instead of the setup one (`CONFIG_NAME`).
+        auto : bool
+            Save to a new, time-stamped file instead of the default configuration file.
+        """
+        status = "registered" if registered is True else "setup"
+        config = self._get_config(registered=registered)
+        if auto:
+            filename = f"{time.strftime('%Y%m%d-%H%M%S')}-{self.name}-configuration-{status}.json"
+        else:
+            filename = (self.REGISTERED_CONFIG_NAME if registered else None) or self.CONFIG_NAME
+        path = self.project_dir / filename
+        self.project_dir.mkdir(exist_ok=True, parents=True)
+        self.write_config(path, config)
+        logger.trace(f"Saved configuration to '{path}'.")
+        return path
 
     def clear(self, **kwargs: ty.Any) -> None:
         """Clear all data from the project."""
@@ -514,9 +660,30 @@ class Workflow:
     def _remove_modality(self, modality: Modality) -> None:
         """Remove modality, handled by sub-class."""
 
-    def auto_add_attachment_images(self, attach_to_modality: str, name: str, path: PathLike) -> None:
-        """Add modality."""
-        from image2image_io.readers import get_simple_reader, is_supported
+    def _resolve_auto_attachment_path(
+        self,
+        attach_to: str,
+        name: str,
+        path: PathLike | None,
+        suffixes: tuple[str, ...] | None = None,
+        fmt: str = "",
+    ) -> Path:
+        """Validate the path used by the `auto_add_attachment_*` methods.
+
+        Parameters
+        ----------
+        attach_to : str
+            Modality to which the attachment is attached; it must already exist.
+        name : str
+            Attachment name; when `path` is empty, the path of the modality with this name is used.
+        path : PathLike | None
+            Path to the attachment file.
+        suffixes : tuple[str, ...], optional
+            Allowed file extensions; any extension is allowed when None.
+        fmt : str
+            Format name used in the error message when the extension is not allowed.
+        """
+        from image2image_io.readers import is_supported
 
         if not path:
             if name not in self.modalities:
@@ -528,8 +695,98 @@ class Workflow:
             raise ValueError("Path does not exist.")
         if not is_supported(path):
             raise ValueError("Unsupported file format.")
-        if attach_to_modality not in self.modalities:
+        if suffixes is not None and path.suffix not in suffixes:
+            raise ValueError(f"Attachment must be in {fmt} format.")
+        if attach_to not in self.modalities:
             raise ValueError("Modality does not exist. Please add it before trying to add an attachment.")
+        return path
+
+    def _resolve_attachment_files(
+        self,
+        attach_to: str,
+        paths: PathLike | list[PathLike],
+        suffixes: tuple[str, ...],
+        fmt: str,
+        kind: str,
+    ) -> list[Path]:
+        """Validate the attachment files and return them as resolved paths.
+
+        Parameters
+        ----------
+        attach_to : str
+            Modality to which the files are attached; it must already exist.
+        paths : PathLike | list[PathLike]
+            Path(s) to the attachment files.
+        suffixes : tuple[str, ...]
+            Allowed file extensions.
+        fmt : str
+            Format name used in the error message when the extension is not allowed.
+        kind : str
+            Kind of attachment used in the error message when the modality does not exist.
+        """
+        if attach_to not in self.modalities:
+            raise ValueError(
+                f"The specified modality '{attach_to}' does not exist. Please add it before adding attachment {kind}.",
+            )
+        if isinstance(paths, (str, Path)):
+            paths = [paths]
+
+        paths_: list[Path] = []
+        for path in paths:
+            path = Path(path)
+            if not path.exists():
+                raise ValueError(f"Path '{path}' does not exist.")
+            if path.suffix not in suffixes:
+                raise ValueError(f"Attachment must be in {fmt} format.")
+            paths_.append(path.resolve())
+        return paths_
+
+    def _add_attachment_set(
+        self,
+        attachments: dict[str, AttachedShapeOrPointDict],
+        kind: ty.Literal["shape", "points"],
+        attach_to: str,
+        name: str,
+        paths: list[Path],
+        pixel_size: float | None,
+    ) -> None:
+        """Add a set of shape or point files to `attachments`.
+
+        Parameters
+        ----------
+        attachments : dict[str, AttachedShapeOrPointDict]
+            Either `attachment_shapes` or `attachment_points`.
+        kind : str
+            Kind of the attachment set, used in messages.
+        attach_to : str
+            Image modality to which the files are attached.
+        name : str
+            Unique name identifier for the set.
+        paths : list[Path]
+            Validated attachment files; they are stored as strings.
+        pixel_size : float, optional
+            Spatial resolution of the data's associated image in units per px (i.e. 0.9 um / px). When None, the pixel
+            size of the `attach_to` modality is used.
+        """
+        if pixel_size is None:
+            pixel_size = self.modalities[attach_to].pixel_size
+        if name in attachments:
+            raise ValueError(f"{kind.capitalize()} set with name '{name}' already exists. Please use a different name.")
+        attachments[name] = {
+            "files": [str(p) for p in paths],
+            "pixel_size": pixel_size,
+            "attach_to": attach_to,
+        }
+        logger.trace(
+            f"Added {kind} set '{name}' with {len(paths)} files, pixel size of {pixel_size:.3f}"
+            f" and attached to {attach_to}.",
+        )
+
+    def auto_add_attachment_images(self, attach_to_modality: str, name: str, path: PathLike) -> None:
+        """Add attachment image, reading its pixel size and channel names from the file."""
+        from image2image_io.readers import get_simple_reader
+
+        path = self._resolve_auto_attachment_path(attach_to_modality, name, path)
         reader: BaseReader = get_simple_reader(path, init_pyramid=False)
         self.add_attachment_images(attach_to_modality, name, path, reader.resolution, reader.channel_names)
 
@@ -592,23 +849,8 @@ class Workflow:
         logger.trace(f"Added attachment image '{name}' to '{attach_to_modality}'.")
 
     def auto_add_attachment_geojson(self, attach_to_modality: str, name: str, path: PathLike) -> None:
-        """Add modality."""
-        from image2image_io.readers import is_supported
-
-        if not path:
-            if name not in self.modalities:
-                raise ValueError(f"Modality '{name}' does not exist. Please add it first.")
-            path = self.modalities[name].path
-
-        path = Path(path)
-        if not path.exists():
-            raise ValueError("Path does not exist.")
-        if not is_supported(path):
-            raise ValueError("Unsupported file format.")
-        if Path(path).suffix not in [".json", ".geojson"]:
-            raise ValueError("Attachment must be in GeoJSON format.")
-        if attach_to_modality not in self.modalities:
-            raise ValueError("Modality does not exist. Please add it before trying to add an attachment.")
+        """Add attachment GeoJSON file after validating it."""
+        path = self._resolve_auto_attachment_path(attach_to_modality, name, path, GEOJSON_SUFFIXES, "GeoJSON")
         self.add_attachment_geojson(attach_to_modality, name, path)
 
     def remove_attachment_geojson(self, name: str) -> None:
@@ -641,53 +883,8 @@ class Workflow:
         pixel_size : float, optional
             spatial resolution of shape data's associated image in units per px (i.e. 0.9 um / px)
         """
-        if attach_to not in self.modalities:
-            raise ValueError(
-                f"The specified modality '{attach_to}' does not exist. Please add it before adding attachment images.",
-            )
-        if isinstance(paths, (str, Path)):
-            paths = [paths]
-
-        paths_: list[Path] = []
-        for path in paths:
-            path = Path(path)
-            if not path.exists():
-                raise ValueError(f"Path '{path}' does not exist.")
-            if path.suffix not in [".json", ".geojson"]:
-                raise ValueError("Attachment must be in GeoJSON format.")
-            paths_.append(path.resolve())
-        if pixel_size is None:
-            pixel_size = self.modalities[attach_to].pixel_size
-        self._add_geojson_set(attach_to, name, paths_, pixel_size)
-
-    def _add_geojson_set(self, attach_to: str, name: str, paths: list[Path], pixel_size: float) -> None:
-        """
-        Add a shape set to the graph.
-
-        Parameters
-        ----------
-        attach_to : str
-            image modality to which the shapes are attached
-        name : str
-            Unique name identifier for the shape set
-        paths : list of file paths
-            list of shape data in geoJSON format or list of dicts containing the following keys:
-            "array" = np.ndarray of xy coordinates, "shape_type" = geojson shape type (Polygon, MultiPolygon, etc.),
-            "shape_name" = class of the shape("tumor","normal",etc.)
-        pixel_size : float
-            spatial resolution of shape data's associated image in units per px (i.e. 0.9 um / px)
-        """
-        if name in self.attachment_shapes:
-            raise ValueError(f"Shape set with name '{name}' already exists. Please use a different name.")
-        self.attachment_shapes[name] = {
-            "files": [str(p) for p in paths],
-            "pixel_size": pixel_size,
-            "attach_to": attach_to,
-        }
-        logger.trace(
-            f"Added shape set '{name}' with {len(paths)} files, pixel size of {pixel_size:.3f}"
-            f" and attached to {attach_to}.",
-        )
+        paths_ = self._resolve_attachment_files(attach_to, paths, GEOJSON_SUFFIXES, "GeoJSON", "images")
+        self._add_attachment_set(self.attachment_shapes, "shape", attach_to, name, paths_, pixel_size)
 
     def auto_add_attachment_points(
         self,
@@ -696,23 +893,8 @@ class Workflow:
         path: PathLike,
         pixel_size: float | None = None,
     ) -> None:
-        """Add modality."""
-        from image2image_io.readers import is_supported
-
-        if not path:
-            if name not in self.modalities:
-                raise ValueError(f"Modality '{name}' does not exist. Please add it first.")
-            path = self.modalities[name].path
-
-        path = Path(path)
-        if not path.exists():
-            raise ValueError("Path does not exist.")
-        if not is_supported(path):
-            raise ValueError("Unsupported file format.")
-        if Path(path).suffix not in [".csv", ".txt", ".tsv", ".parquet"]:
-            raise ValueError("Attachment must be in Points format.")
-        if attach_to not in self.modalities:
-            raise ValueError("Modality does not exist. Please add it before trying to add an attachment.")
+        """Add attachment points file after validating it."""
+        path = self._resolve_auto_attachment_path(attach_to, name, path, POINTS_SUFFIXES, "Points")
         if pixel_size is None:
             pixel_size = self.modalities[attach_to].pixel_size
         self.add_attachment_points(attach_to, name, path, pixel_size)
@@ -732,68 +914,21 @@ class Workflow:
         pixel_size: float | None = None,
     ) -> None:
         """
-        Add attached shapes.
-
-        Parameters
-        ----------
-        attach_to : str
-            image modality to which the shapes are attached
-        name : str
-            Unique name identifier for the shape set
-        paths : list of file paths
-            list of shape data in geoJSON format or list of dicts containing the following keys:
-            "array" = np.ndarray of xy coordinates, "shape_type" = geojson shape type (Polygon, MultiPolygon, etc.),
-            "shape_name" = class of the shape("tumor","normal",etc.)
-        pixel_size : float
-            spatial resolution of shape data's associated image in units per px (i.e. 0.9 um / px)
-        """
-        if isinstance(paths, (str, Path)):
-            paths = [paths]
-
-        if attach_to not in self.modalities:
-            raise ValueError(
-                f"The specified modality '{attach_to}' does not exist. Please add it before adding attachment objects.",
-            )
-        paths_: list[Path] = []
-        for path in paths:
-            path = Path(path)
-            if not path.exists():
-                raise ValueError(f"Path '{path}' does not exist.")
-            if Path(path).suffix not in [".csv", ".txt", ".tsv", ".parquet"]:
-                raise ValueError("Attachment must be in Points format.")
-            paths_.append(path.resolve())
-        if pixel_size is None:
-            pixel_size = self.modalities[attach_to].pixel_size
-        self._add_points_set(attach_to, name, paths_, pixel_size)
-
-    def _add_points_set(self, attach_to: str, name: str, paths: list[Path], pixel_size: float) -> None:
-        """
-        Add a shape set to the graph.
+        Add attached points.
 
         Parameters
         ----------
         attach_to : str
             image modality to which the points are attached
         name : str
-            Unique name identifier for the shape set
+            Unique name identifier for the points set
         paths : list of file paths
-            list of shape data in geoJSON format or list of dicts containing the following keys:
-            "array" = np.ndarray of xy coordinates, "shape_type" = geojson shape type (Polygon, MultiPolygon, etc.),
-            "shape_name" = class of the shape("tumor","normal",etc.)
-        pixel_size : float
-            spatial resolution of shape data's associated image in units per px (i.e. 0.9 um / px)
+            list of point data files (.csv, .txt, .tsv or .parquet)
+        pixel_size : float, optional
+            spatial resolution of point data's associated image in units per px (i.e. 0.9 um / px)
         """
-        if name in self.attachment_points:
-            raise ValueError(f"Shape set with name '{name}' already exists. Please use a different name.")
-        self.attachment_points[name] = {
-            "files": paths,
-            "pixel_size": pixel_size,
-            "attach_to": attach_to,
-        }
-        logger.trace(
-            f"Added points set '{name}' with {len(paths)} files, pixel size of {pixel_size:.3f}"
-            f" and attached to {attach_to}.",
-        )
+        paths_ = self._resolve_attachment_files(attach_to, paths, POINTS_SUFFIXES, "Points", "objects")
+        self._add_attachment_set(self.attachment_points, "points", attach_to, name, paths_, pixel_size)
 
     def auto_add_merge_modalities(self, name: str):
         """Add merge modalities."""
@@ -849,25 +984,21 @@ class Workflow:
                     logger.trace(f"Added attachment image '{name}' attached to '{attach_to}'")
                 logger.trace(f"Loaded attachment images in {timer(since_last=True)}")
 
-            if config.get("attachment_shapes"):
-                for name, shape_dict in config["attachment_shapes"].items():
-                    if "shape_files" in shape_dict:
-                        shape_dict["files"] = shape_dict.pop("shape_files")
-                    if "attach_to_modality" in shape_dict:
-                        shape_dict["attach_to"] = shape_dict.pop("attach_to_modality")
-                    _require_config_keys(shape_dict, ("files", "pixel_size", "attach_to"), "Shape dict")
-                    self.attachment_shapes[name] = shape_dict
-                logger.trace(f"Loaded attachment shapes in {timer(since_last=True)}")
-
-            if config.get("attachment_points"):
-                for name, shape_dict in config["attachment_points"].items():
-                    if "point_files" in shape_dict:
-                        shape_dict["files"] = shape_dict.pop("point_files")
-                    if "attach_to_modality" in shape_dict:
-                        shape_dict["attach_to"] = shape_dict.pop("attach_to_modality")
-                    _require_config_keys(shape_dict, ("files", "pixel_size", "attach_to"), "Point dict")
-                    self.attachment_points[name] = shape_dict
-                logger.trace(f"Loaded attachment points in {timer(since_last=True)}")
+            # shapes and points share the same layout; `legacy_key` is the old name of the "files" key
+            for key, legacy_key, attachments, label in (
+                ("attachment_shapes", "shape_files", self.attachment_shapes, "Shape"),
+                ("attachment_points", "point_files", self.attachment_points, "Point"),
+            ):
+                if not config.get(key):
+                    continue
+                for name, attachment in config[key].items():
+                    if legacy_key in attachment:
+                        attachment["files"] = attachment.pop(legacy_key)
+                    if "attach_to_modality" in attachment:
+                        attachment["attach_to"] = attachment.pop("attach_to_modality")
+                    _require_config_keys(attachment, ("files", "pixel_size", "attach_to"), f"{label} dict")
+                    attachments[name] = attachment
+                logger.trace(f"Loaded {key.replace('_', ' ')} in {timer(since_last=True)}")
 
     def _load_merge_from_config(self, config: dict) -> None:
         # load merge modalities

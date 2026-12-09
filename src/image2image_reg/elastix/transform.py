@@ -26,6 +26,7 @@ from image2image_reg.utils.transform_utils import (
     _transform_original_from_um_to_px,
     _transform_transformed_from_px_to_um,
 )
+from image2image_reg.utils.utilities import pixel_size_is_specified
 
 if ty.TYPE_CHECKING:
     from image2image_reg.wrapper import ImageWrapper
@@ -364,7 +365,7 @@ def transform_attached_point(
     from image2image_io.readers.points_reader import read_points
     from image2image_io.readers.shapes_reader import get_shape_columns
 
-    is_in_px = source_pixel_size != 1.0
+    is_in_px = pixel_size_is_specified(source_pixel_size)
 
     # read data
     path = Path(path)
@@ -484,8 +485,8 @@ def transform_attached_shape(
     from image2image_io.readers.shapes_reader import ShapesReader
     from koyo.json import write_json_data
 
-    # if value is equal to 1.0, then the coordinates are in pixels
-    is_in_px = source_pixel_size != 1.0
+    # a pixel size of 1.0 means it was not specified (coordinates are already in microns); otherwise they are in pixels
+    is_in_px = pixel_size_is_specified(source_pixel_size)
 
     if mode == "image":
         height, width = image_shape

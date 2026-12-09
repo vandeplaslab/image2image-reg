@@ -31,6 +31,20 @@ def _safe_delete(file_: Path) -> None:
             logger.error(f"Could not delete {file_}. {e}")
 
 
+def pixel_size_is_specified(pixel_size: float) -> bool:
+    """Return whether a pixel size was specified by the user.
+
+    A pixel size of 1.0 is the default and means that it was not specified (1 px = 1 um), in which case coordinates are
+    used as-is. Any other value means that coordinates are in pixel (index) units and must be scaled by the pixel size.
+
+    Parameters
+    ----------
+    pixel_size : float
+        Pixel size in units per px (e.g. 0.5 um / px).
+    """
+    return pixel_size != 1.0
+
+
 def make_new_name(
     src_name: str,
     ref_name: str | None = None,
