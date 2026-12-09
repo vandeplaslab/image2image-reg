@@ -112,16 +112,15 @@ def _cleanup_transform_coordinate_image(
     values = image_of_index[yy, xx]
     sort = np.argsort(values)
     values = values[sort]
-    xx = xx[sort] - 1
-    yy = yy[sort] - 1
+    # coordinates were written at [y, x] (see `_prepare_transform_coordinate_image`), so no offset is needed
+    xx = xx[sort]
+    yy = yy[sort]
     # find nearest indices
     indices = find_nearest_index_batch(values, index_of_coords)
     # find indices of elements that we failed to find
-    failed_mask = np.ones(len(values), dtype=bool) if indices.size == 0 else values[indices] != index_of_coords
+    failed_mask = np.ones(len(index_of_coords), dtype=bool) if indices.size == 0 else values[indices] != index_of_coords
     new_x = xx[indices]
-    new_x = new_x + np.random.uniform(-0.3, 0.3, len(indices))
     new_y = yy[indices]
-    new_y = new_y + np.random.uniform(-0.3, 0.3, len(indices))
     return new_x / MULTIPLIER, new_y / MULTIPLIER, failed_mask
 
 
@@ -163,16 +162,17 @@ def _convert_geojson_to_df(
 
         # convert polygons
         elif geometry["type"] == "Polygon":
+            # all rings (exterior + holes) share the same index so that they are reassembled into one polygon
             for outer, ring in enumerate(geometry["coordinates"]):
                 for x, y in ring:
                     x, y = _transform_original_from_um_to_px(x, y, is_px, source_pixel_size)
                     # x, y, index, inner, outer, type
                     data.append([x, y, n, outer, 0, "pg"])
-                n_to_prop[n] = {
-                    "props": feature.get("properties", {}),
-                    "id": feature.get("id", None),
-                }
-                n += 1
+            n_to_prop[n] = {
+                "props": feature.get("properties", {}),
+                "id": feature.get("id", None),
+            }
+            n += 1
 
         # convert multi-polygons
         elif geometry["type"] == "MultiPolygon":
@@ -182,10 +182,11 @@ def _convert_geojson_to_df(
                         x, y = _transform_original_from_um_to_px(x, y, is_px, source_pixel_size)
                         # x, y, index, inner, outer, type
                         data.append([x, y, n, outer, inner, "mp"])
-                    n_to_prop[n] = {
-                        "props": feature.get("properties", {}),
-                        "id": feature.get("id", None),
-                    }
+            n_to_prop[n] = {
+                "props": feature.get("properties", {}),
+                "id": feature.get("id", None),
+            }
+            n += 1
     if data:
         df = pl.DataFrame(data, schema=["x", "y", "unique_index", "outer", "inner", "type"], orient="row")
     else:
@@ -209,7 +210,7 @@ def _convert_df_to_geojson(
     n_to_prop: dict[int, dict] | None = None,
 ) -> list[dict]:
     """Convert DataFrame back to GeoJSON."""
-    from shapely.geometry import Polygon, mapping
+    from shapely.geometry import mapping, shape
     from shapely.validation import make_valid
 
     if n_to_prop is None:
@@ -265,8 +266,8 @@ def _convert_df_to_geojson(
 
             for row in dff.iter_rows(named=True):
                 x_, y_ = _transform_transformed_from_px_to_um(row["x"], row["y"], as_px, target_pixel_size)
-                # prepare the geometry
-                if row["outer"] == 0 and len(geometry["coordinates"]) == 0:
+                # prepare the geometry - one list per ring (exterior + holes)
+                while len(geometry["coordinates"]) <= row["outer"]:
                     geometry["coordinates"].append([])
                 geometry["coordinates"][row["outer"]].append([round(x_, 2), round(y_, 2)])
 
@@ -287,10 +288,11 @@ def _convert_df_to_geojson(
             continue
         if not failed:
             try:
-                for shape in geometry["coordinates"]:
-                    polygon = make_valid(Polygon(shape))
-                    geometry = mapping(polygon)
-                    geojson_data_fixed.append({"type": "Feature", **kws, "geometry": geometry, "properties": prop})
+                # only (multi-)polygons can be fixed, other geometries are kept as they are
+                fixed_geometry = geometry
+                if geometry["type"] in ("Polygon", "MultiPolygon"):
+                    fixed_geometry = mapping(make_valid(shape(geometry)))
+                geojson_data_fixed.append({"type": "Feature", **kws, "geometry": fixed_geometry, "properties": prop})
             except Exception:
                 failed = True
                 logger.warning("Failed to automatically fix shape to GeoJSON.")

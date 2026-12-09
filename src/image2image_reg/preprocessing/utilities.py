@@ -194,6 +194,8 @@ def jab2rgb(jab: np.ndarray, cspace: str = "CAM16UCS") -> np.ndarray:
 
 
 def estimate_k(x, max_k: int = 100, step_size: int = 10):
+    from sklearn.cluster import MiniBatchKMeans
+
     if max_k <= 10:
         step_size = 1
 
@@ -217,10 +219,9 @@ def estimate_k(x, max_k: int = 100, step_size: int = 10):
 
         for i in potential_c:
             try:
-                clusterer = cluster.MiniBatchKMeans(n_clusters=i, n_init=3)
+                clusterer = MiniBatchKMeans(n_clusters=i, n_init=3)
                 clusterer.fit(x)
-
-            except Exception:
+            except ValueError:  # e.g. fewer samples than clusters
                 continue
             inertia_list.append(clusterer.inertia_)
             nc.append(i)
