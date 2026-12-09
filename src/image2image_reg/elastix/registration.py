@@ -126,9 +126,10 @@ class Registration(dict, Enum, metaclass=_RegModelMeta):
         """Create a Registration from a name."""
         if isinstance(name, Registration):
             return name
-        try:
-            return getattr(cls, name)
-        except AttributeError:
+        # look up members only (not other class attributes) and accept hyphenated names like `Registration[...]`
+        member = cls.__members__.get(name.replace("-", "_")) if isinstance(name, str) else None
+        if member is None:
             raise ValueError(
                 f"unrecognized registration parameter ({name}), please specify one of {[i.name for i in cls]}",
             )
+        return member

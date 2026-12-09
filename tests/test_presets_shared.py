@@ -8,6 +8,7 @@ import json
 import pytest
 
 from image2image_reg.cli._common import get_preprocessing
+from image2image_reg.elastix.registration import Registration
 from image2image_reg.elastix.registration_map import AVAILABLE_REGISTRATIONS, DEFAULT_REGISTRATION_PARAMETERS_MAP
 from image2image_reg.elastix.transformation_map import (
     BASE_AFFINE_TRANSFORM,
@@ -110,3 +111,15 @@ def test_export_channel_list_validator() -> None:
     assert export.channel_names == ["1", "b"]
     assert export.channel_colors == ["#fff", "3"]
     assert Export(channel_ids=None).channel_ids is None
+
+
+@pytest.mark.parametrize("name", ["nl-reduced", "nl_reduced"])
+def test_registration_from_name_accepts_hyphenated_names(name: str) -> None:
+    """O5: `from_name` must accept the same names as `Registration[...]`."""
+    assert Registration.from_name(name) is Registration["nl-reduced"]
+
+
+@pytest.mark.parametrize("name", ["from_name", "value", "unknown", 1])
+def test_registration_from_name_rejects_non_members(name) -> None:
+    with pytest.raises(ValueError):
+        Registration.from_name(name)
