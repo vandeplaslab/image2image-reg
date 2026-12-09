@@ -141,7 +141,7 @@ def test_attachment_validation(tmp_path, images, points):
         obj.add_attachment_geojson("a", "shapes", points)
     with pytest.raises(ValueError, match="before adding attachment objects"):
         obj.add_attachment_points("missing", "points", points)
-    with pytest.raises(ValueError, match="before adding attachment images"):
+    with pytest.raises(ValueError, match="before adding attachment shapes"):
         obj.add_attachment_geojson("missing", "shapes", get_test_file("polygons.geojson"))
     with pytest.raises(ValueError, match="Attachment must be in GeoJSON format"):
         obj.auto_add_attachment_geojson("a", "shapes", images[0])

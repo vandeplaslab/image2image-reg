@@ -883,7 +883,7 @@ class Workflow:
         pixel_size : float, optional
             spatial resolution of shape data's associated image in units per px (i.e. 0.9 um / px)
         """
-        paths_ = self._resolve_attachment_files(attach_to, paths, GEOJSON_SUFFIXES, "GeoJSON", "images")
+        paths_ = self._resolve_attachment_files(attach_to, paths, GEOJSON_SUFFIXES, "GeoJSON", "shapes")
         self._add_attachment_set(self.attachment_shapes, "shape", attach_to, name, paths_, pixel_size)
 
     def auto_add_attachment_points(
