@@ -1077,6 +1077,7 @@ def _export(
                 write_registered=write_registered,
                 write_not_registered=write_not_registered,
                 write_attached=write_attached_images,
+                to_original_size=original_size,
             )
         if has_i2i and viewer:
             open_in_viewer(obj.project_dir)
@@ -1138,6 +1139,7 @@ def final_runner(
             write_registered=write_registered,
             write_not_registered=write_not_registered,
             write_attached=write_attached,
+            to_original_size=original_size,
             gzip=gzip,
         )
 

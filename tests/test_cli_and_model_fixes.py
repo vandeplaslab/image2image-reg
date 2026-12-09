@@ -371,3 +371,13 @@ def test_project_round_trip_with_polygon_and_export(tmp_path: Path) -> None:
     assert modality.preprocessing.rotate_counter_clockwise == -90
     assert modality.export.channel_ids == [0]
     assert modality.output_pixel_size == (0.5, 0.5)
+
+
+@pytest.mark.parametrize("original_size", [True, False])
+def test_final_runner_passes_original_size(original_size: bool) -> None:
+    """`final` must forward the original-size flag instead of only printing it."""
+    from image2image_reg.cli.elastix import final_runner
+
+    with patch("image2image_reg.workflows.ElastixReg.from_path") as from_path:
+        final_runner(["project.wsireg"], original_size)
+    assert from_path.return_value.export_transforms.call_args.kwargs["to_original_size"] is original_size
