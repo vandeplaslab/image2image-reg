@@ -347,3 +347,40 @@ def test_is_registered_requires_registration_paths(tmp_path, images):
     _mark_registered(obj)
     assert obj.is_registered is True
     assert obj.registration_pending is False
+
+
+def test_rename_registered_modality_reloads_transforms(tmp_path, images):
+    """O4: renaming registered modalities and saving must keep the transforms loadable."""
+    obj = ElastixReg(name="test", output_dir=tmp_path, cache=True)
+    obj.add_modality("a", get_test_file("ellipse_moving.tiff"), preprocessing=Preprocessing.basic())
+    obj.add_modality("b", get_test_file("ellipse_target.tiff"), preprocessing=Preprocessing.basic())
+    obj.add_registration_path("a", "b", transform=["rigid", "affine"])
+    obj.register()
+    point = (50.0, 40.0)
+    expected = obj.transformations["a"]["full-transform-seq"].final_transform.TransformPoint(point)
+
+    obj.rename_modality("a", "source")
+    obj.rename_modality("b", "target")
+    assert list(obj.transformations["source"])[:2] == ["initial-source", "000-to-target"]
+    obj.save()
+
+    names = {p.name for p in obj.transformations_dir.iterdir()}
+    assert names == {"source_to_target_transformations.json"}
+    assert not [p for p in obj.cache_dir.iterdir() if p.name.startswith(("a_hash=", "b_hash="))]
+    assert [p for p in obj.cache_dir.iterdir() if p.name.startswith("source_hash=")]
+
+    loaded = ElastixReg.from_path(obj.project_dir)
+    assert loaded.is_registered
+    sequence = loaded.transformations["source"]["full-transform-seq"]
+    np.testing.assert_allclose(sequence.final_transform.TransformPoint(point), expected)
+
+
+def test_rename_swap_moves_files_without_overwriting(tmp_path):
+    from image2image_reg.workflows.elastix import _compose_renames, _move_files
+
+    assert _compose_renames([("a", "tmp"), ("b", "a"), ("tmp", "b")]) == {"a": "b", "b": "a"}
+    (tmp_path / "a.txt").write_text("a")
+    (tmp_path / "b.txt").write_text("b")
+    _move_files([(tmp_path / "a.txt", tmp_path / "b.txt"), (tmp_path / "b.txt", tmp_path / "a.txt")])
+    assert (tmp_path / "a.txt").read_text() == "b"
+    assert (tmp_path / "b.txt").read_text() == "a"

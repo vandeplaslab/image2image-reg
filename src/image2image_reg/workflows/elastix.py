@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 import typing as ty
 from contextlib import suppress
@@ -89,6 +90,8 @@ class ElastixReg(Workflow):
         self.transform_path_map: dict[str, list[SourceTargetPair]] = {}
         self.original_size_transforms: dict[str, list[dict]] = {}
         self.transformations: dict[str, dict] = {}
+        # (old, new) modality renames that still have to be applied to files on disk (done by `save`)
+        self._pending_renames: list[tuple[str, str]] = []
 
         # cache where we will store temporary data
         self.preprocessed_cache: dict[str, dict] = {
@@ -476,6 +479,82 @@ class ElastixReg(Workflow):
         for data in (self.transformations, self.original_size_transforms, *self.preprocessed_cache.values()):
             if old_name in data:
                 data[new_name] = data.pop(old_name)
+        # rename the modality inside transformation keys, keeping their order (it defines the composition order)
+        mapping = {old_name: new_name}
+        for source, transforms in self.transformations.items():
+            self.transformations[source] = {_rename_transform_key(k, mapping): v for k, v in transforms.items()}
+        for edge in self.registration_nodes:
+            if edge.get("transform_tag"):
+                edge["transform_tag"] = (
+                    f"{edge['modalities']['source']}_to_{edge['modalities']['target']}_transformations.json"
+                )
+        # cache, transformation files and the registered config are renamed on the next `save()`
+        self._pending_renames.append((old_name, new_name))
+
+    def save(self, registered: bool = False, auto: bool = False, **kwargs: ty.Any) -> Path:
+        """Save configuration to file and rename files of renamed modalities on disk."""
+        path = super().save(registered=registered, auto=auto, **kwargs)
+        if not auto:
+            self._rename_files_on_disk(update_registered_config=not registered)
+        return path
+
+    def _rename_files_on_disk(self, update_registered_config: bool) -> None:
+        """Apply pending modality renames to the cache, transformation files and the registered config."""
+        mapping = _compose_renames(self._pending_renames)
+        self._pending_renames = []
+        if not mapping or not self.project_dir.exists():
+            return
+        current_to_original = {current: original for original, current in mapping.items()}
+        moves: list[tuple[Path, Path]] = []
+        # cache files: `<name>_hash=...` and `<name>-regpx=<n>_hash=...`
+        for path in self.cache_dir.iterdir():
+            for original, current in mapping.items():
+                match = re.match(rf"{re.escape(original)}((?:-regpx=\d+)?_hash=.+)$", path.name)
+                if match:
+                    moves.append((path, path.with_name(current + match.group(1))))
+                    break
+        # transformation files: `[<project>-]<source>_to_<target>_transformations.json`
+        transformation_files = []
+        attached = [name for name, attach_to in self.attachment_images.items() if attach_to in self.registration_paths]
+        sources = [*self.registration_paths, *attached]
+        for source in sources:
+            target = self.registration_paths[self.attachment_images.get(source, source)][-1]
+            old_source, old_target = current_to_original.get(source, source), current_to_original.get(target, target)
+            for prefix in ("", f"{self.name}-"):
+                old = self.transformations_dir / f"{prefix}{old_source}_to_{old_target}_transformations.json"
+                new = self.transformations_dir / f"{prefix}{source}_to_{target}_transformations.json"
+                if old != new and old.exists():
+                    moves.append((old, new))
+                transformation_files.append(new)
+        _move_files(moves)
+        for path in transformation_files:
+            if path.exists():
+                data = read_json_data(path)
+                renamed = {_rename_transform_key(k, mapping): v for k, v in data.items()}
+                if list(renamed) != list(data):
+                    write_json_data(path, renamed)
+
+        path = self.project_dir / self.REGISTERED_CONFIG_NAME
+        if update_registered_config and path.exists():
+            registered_config = read_json_data(path)
+            config = self._get_config(registered=False)
+            for edge in registered_config.get("registration_graph_edges") or []:
+                for key in ("source", "target"):
+                    edge["modalities"][key] = mapping.get(edge["modalities"][key], edge["modalities"][key])
+                if edge.get("transform_tag"):
+                    edge["transform_tag"] = (
+                        f"{edge['modalities']['source']}_to_{edge['modalities']['target']}_transformations.json"
+                    )
+            config["registration_graph_edges"] = registered_config.get("registration_graph_edges")
+            for key in (
+                "original_size_transforms",
+                "registration_image_spacing",
+                "registration_image_sizes",
+                "registration_pixel_cap_factors",
+            ):
+                values = registered_config.get(key)
+                config[key] = {mapping.get(k, k): v for k, v in values.items()} if values else values
+            self.write_config(path, config)
 
     @property
     def n_registrations(self) -> int:
@@ -2164,6 +2243,42 @@ class ElastixReg(Workflow):
                 iwsreg.add_registration_path(name, reference, ["rigid", "affine", "nl"])
         iwsreg.save()
         return iwsreg
+
+
+def _compose_renames(renames: list[tuple[str, str]]) -> dict[str, str]:
+    """Collapse a chain of (old, new) renames into {original name: current name}."""
+    mapping: dict[str, str] = {}
+    for old, new in renames:
+        original = next((k for k, v in mapping.items() if v == old), old)
+        mapping[original] = new
+    return {k: v for k, v in mapping.items() if k != v}
+
+
+def _rename_transform_key(key: str, mapping: dict[str, str]) -> str:
+    """Rename the modality in `initial-<name>[-NN]` and `NNN-to-<name>` transformation keys."""
+    for old, new in mapping.items():
+        match = re.fullmatch(rf"initial-{re.escape(old)}(-\d+)?", key)
+        if match:
+            return f"initial-{new}{match.group(1) or ''}"
+        match = re.fullmatch(rf"(\d+-to-){re.escape(old)}", key)
+        if match:
+            return f"{match.group(1)}{new}"
+    return key
+
+
+def _move_files(moves: list[tuple[Path, Path]]) -> None:
+    """Rename files in two steps so that swapped names do not overwrite each other."""
+    staged = []
+    for source, destination in moves:
+        temporary = source.with_name(source.name + ".renaming")
+        source.rename(temporary)
+        staged.append((source, temporary, destination))
+    for source, temporary, destination in staged:
+        if destination.exists():
+            logger.warning(f"Cannot rename '{source.name}' to '{destination.name}' as it already exists.")
+            temporary.rename(source)
+        else:
+            temporary.rename(destination)
 
 
 def _to_transform_sequence(transforms: list[dict] | None) -> TransformSequence | None:
