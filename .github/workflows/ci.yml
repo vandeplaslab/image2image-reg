@@ -72,7 +72,7 @@ jobs:
           include-hidden-files: true
 
       - name: Coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
 
   deploy_test:
     name: Deploy to PyPI (test)
