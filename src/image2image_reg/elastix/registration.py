@@ -43,10 +43,10 @@ def _read_elastix_parameter_file(
 
 class _RegModelMeta(EnumMeta):
     def __getitem__(self, name):
-        if isinstance(name, str) and "-" in name:
-            name = name.replace("-", "_")
+        # only normalise the member name - file paths must be checked as given
+        member_name = name.replace("-", "_") if isinstance(name, str) else name
         try:
-            return super().__getitem__(name)
+            return super().__getitem__(member_name)
         except (TypeError, KeyError):
             if isinstance(name, (str, Path)) and Path(name).exists():
                 return _read_elastix_parameter_file(name)

@@ -96,7 +96,7 @@ class TransformMixin:
     def __call__(self, image: sitk.Image) -> sitk.Image:
         """Transform."""
         if self.resampler is None:
-            self._build_resampler()
+            self._build_resampler(inverse=self.inverse)
             if self.resampler is None:
                 raise ValueError("Resampler not built, call `build_resampler` first")
         return self.resampler.Execute(image)  # type: ignore[no-any-return, no-untyped-call]
@@ -131,9 +131,8 @@ class TransformMixin:
         silent: bool
             Whether to show progress bar
         inverse : bool
-            Whether to apply the forward transformation - if points are being transformed from moving -> fixed, then we
-            always used the inverse transformation (in forward order). IF you wish to go from moving -> fixed, then you
-            must use the inverse transformation (in reverse order).
+            By default (False) points are mapped from moving -> fixed space using the inverse transformation. If True,
+            points are mapped back from fixed -> moving space using the forward transformation.
 
         Returns
         -------
@@ -144,7 +143,7 @@ class TransformMixin:
             raise ValueError("Output spacing not set, call `set_output_spacing` first")
 
         target_pixel_size = self.output_spacing[0]
-        transform = self.reverse_final_transform if inverse else self.inverse_final_transform
+        transform = self.final_transform if inverse else self.inverse_final_transform
 
         return transform_points(
             transform,
@@ -213,7 +212,7 @@ class TransformMixin:
             self.elastix_transform["Size"] = [str(i) for i in output_size]
         else:
             self.transforms[-1].elastix_transform["Size"] = [str(i) for i in output_size]
-        self._build_resampler()
+        self._build_resampler(inverse=self.inverse)
 
     def set_output_spacing(
         self,
@@ -246,7 +245,7 @@ class TransformMixin:
             self.transforms[-1].elastix_transform["Spacing"] = [str(i) for i in spacing]
             self.transforms[-1].elastix_transform["Size"] = [str(i) for i in output_size]
         logger.trace(f"Updated output spacing and size of {self} with spacing={spacing} and size={output_size}")
-        self._build_resampler()
+        self._build_resampler(inverse=self.inverse)
 
     def as_array(
         self,
@@ -257,7 +256,9 @@ class TransformMixin:
     ) -> np.ndarray | None:
         """Creates an affine transform matrix as np.ndarray whether the center of rotation is 0,0.
 
-        Optionally in physical or pixel coordinates.
+        Optionally in physical or pixel coordinates. Only a single linear `Transform` is supported - composite
+        transforms (e.g. any `TransformSequence`) raise a `NotImplementedError`. The pixel conversion assumes
+        isotropic scaling of the matrix (only the center and translation are rescaled).
 
         Parameters
         ----------
@@ -278,6 +279,8 @@ class TransformMixin:
         if not self.final_transform:
             raise ValueError("Final transform does not exist yet.")
 
+        if isinstance(self.final_transform, sitk.CompositeTransform):
+            raise NotImplementedError("Composite transforms cannot be represented as a single affine matrix.")
         if self.is_linear:
             order = slice(None, None, -1 if yx else 1)
 
@@ -289,7 +292,7 @@ class TransformMixin:
             translation = np.array(transform.GetTranslation()[order])
 
             if px:
-                phys_to_index = 1 / np.asarray(self.output_spacing).astype(np.float64)
+                phys_to_index = 1 / np.asarray(self.output_spacing, dtype=np.float64)[order]
                 center *= phys_to_index
                 translation *= phys_to_index
 
@@ -332,7 +335,8 @@ class Transform(TransformMixin):
     """
 
     def __init__(self, elastix_transform: dict):
-        self.elastix_transform: dict[str, list[str]] = elastix_transform
+        # copy so that `set_output_spacing`/`set_output_size` never modify the caller's dict
+        self.elastix_transform: dict[str, list[str]] = dict(elastix_transform)
         self._parameter_hash = _hash_parameters(elastix_transform)
         self.transforms = [self]
 
@@ -536,7 +540,7 @@ class TransformSequence(TransformMixin):
 
         if isinstance(transforms, (str, Path)):
             tform_list, tform_idx = _read_elastix_transform(transforms)
-            self.transform_sequence_index = tform_idx
+            self._extend_transform_sequence_index(tform_idx)
             reg_transforms = [Transform(t) for t in tform_list]
             self.transforms = self.transforms + reg_transforms
         elif isinstance(transforms, list):
@@ -550,10 +554,12 @@ class TransformSequence(TransformMixin):
                 self.transforms = [*self.transforms, *reg_transforms]
             else:
                 self.transforms = reg_transforms
-            self.transform_sequence_index = transform_sequence_index
+            if transform_sequence_index is None:
+                transform_sequence_index = list(range(len(reg_transforms)))
+            self._extend_transform_sequence_index(transform_sequence_index)
         elif isinstance(transforms, Transform):
             self.transforms = [*self.transforms, transforms]
-            self.transform_sequence_index = transform_sequence_index
+            self._extend_transform_sequence_index(transform_sequence_index if transform_sequence_index else [0])
         self._update_transform_properties()
 
     @property
@@ -563,6 +569,14 @@ class TransformSequence(TransformMixin):
 
     @transform_sequence_index.setter
     def transform_sequence_index(self, transform_seq: list[int]) -> None:
+        if len(transform_seq) != len(self.transforms):
+            raise ValueError("Transform sequence index must have the same length as the transforms.")
+        self._transform_sequence_index = list(transform_seq)
+        if self.transforms:
+            self._update_transform_properties()
+
+    def _extend_transform_sequence_index(self, transform_seq: list[int]) -> None:
+        """Append indices of newly added transforms, offset to come after the existing ones."""
         reindex_val = 0
         if len(self._transform_sequence_index) > 0:
             reindex_val = np.max(self._transform_sequence_index) + 1
@@ -588,6 +602,10 @@ class TransformSequence(TransformMixin):
             else:
                 composite_index = composite_index + list(in_seq_tform_idx)
 
+        # NOTE: `sorted` undoes the within-group reversal above, so transforms are always added in ascending
+        # (file) order, which matches sequences built in-session (one index per transform). Elastix (transformix)
+        # composes the parameter maps of a single registration the other way round (T1(T0(x))). The ascending order
+        # is kept on purpose so that existing projects keep producing identical output.
         for transform_index in sorted(composite_index, reverse=reverse):
             yield transforms[transform_index]
 
@@ -597,8 +615,12 @@ class TransformSequence(TransformMixin):
         self.output_direction = self.transforms[-1].output_direction
         self.output_origin = self.transforms[-1].output_origin
         self.resample_interpolator = self.transforms[-1].resample_interpolator
+        # invalidate cached composites that depend on the list of transforms
+        self._inverse_transform = None
+        self._reverse_composite_transform = None
+        self._reverse_inverse_composite_transform = None
         self._build_composite_transform()
-        self._build_resampler()
+        self._build_resampler(inverse=self.inverse)
 
     def _build_composite_transform(self) -> sitk.CompositeTransform:
         """Build composite transform from a list of transforms."""

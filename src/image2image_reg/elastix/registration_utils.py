@@ -92,15 +92,21 @@ def json_to_pmap_dict(json_file: str) -> dict[str, ty.Any]:
     return read_json_data(json_file)
 
 
-def _prepare_reg_models(reg_params: list[str | Registration | dict[str, list[str]]]) -> list[dict[str, list[str]]]:
+def _prepare_reg_models(
+    reg_params: list[str | Path | Registration | dict[str, list[str]]],
+) -> list[dict[str, list[str]]]:
     prepared_params = []
     for rp in reg_params:
         if isinstance(rp, Registration):
             prepared_params.append(rp.value)
-        elif isinstance(rp, str):
-            prepared_params.append(Registration[rp].value)
+        elif isinstance(rp, (str, Path)):
+            # preset name returns a `Registration`, a parameter file path returns a plain dict
+            params = Registration[rp]
+            prepared_params.append(params.value if isinstance(params, Registration) else params)
         elif isinstance(rp, dict):
             prepared_params.append(rp)
+        else:
+            raise TypeError(f"Unsupported registration parameter type: {type(rp)}")
     return prepared_params
 
 

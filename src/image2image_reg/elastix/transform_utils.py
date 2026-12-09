@@ -52,10 +52,10 @@ def compute_affine_bound(
     spacing: float = 1,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
     """Compute affine bounds."""
-    w, h = shape
+    w, h = shape  # (width, height)
 
     angle = calculate_rotation_angle(affine)
-    new_width, new_height = compute_rotation_bounds(shape, angle)
+    new_width, new_height = compute_rotation_bounds((h, w), angle)  # expects (height, width)
     new_width = max(w, new_width)
     new_height = max(h, new_height)
 
@@ -406,6 +406,7 @@ def generate_rigid_rotation_transform(image: sitk.Image, spacing: float, angle_d
     SimpleITK.ParameterMap of rotation transformation (EulerTransform)
     """
     tform = deepcopy(BASE_RIGID_TRANSFORM)
+    original_spacing = image.GetSpacing()  # restored below so the caller's image is unchanged
     image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
     bound_w_px, bound_h_px = compute_rotation_bounds_for_image(image, angle_deg=angle_deg)
     # calculate rotation center point
@@ -427,6 +428,7 @@ def generate_rigid_rotation_transform(image: sitk.Image, spacing: float, angle_d
         str(-1 * translation_x_phy),
         str(-1 * translation_y_phy),
     ]
+    image.SetSpacing(original_spacing)  # type: ignore[no-untyped-call]
     return tform
 
 
@@ -446,6 +448,7 @@ def generate_rigid_translation_transform(
     """
     tform = deepcopy(BASE_RIGID_TRANSFORM)
     inv_spacing = 1 / spacing
+    original_spacing = image.GetSpacing()  # restored below so the caller's image is unchanged
     image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
     bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=0)
 
@@ -458,6 +461,7 @@ def generate_rigid_translation_transform(
     tform["Size"] = [str(math.ceil(size_x_px)), str(math.ceil(size_y_px))]
     tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
     tform["TransformParameters"] = [str(0), str(int(translation_x_phy)), str(int(translation_y_phy))]
+    image.SetSpacing(original_spacing)  # type: ignore[no-untyped-call]
     return tform
 
 
@@ -590,6 +594,7 @@ def generate_rigid_translation_transform_alt(
     """
     w, h = image.GetSize()  # type: ignore[no-untyped-call]
     tform = deepcopy(BASE_RIGID_TRANSFORM)
+    original_spacing = image.GetSpacing()  # restored below so the caller's image is unchanged
     image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
     bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=0)
 
@@ -616,6 +621,7 @@ def generate_rigid_translation_transform_alt(
         str(translation_x_phy),
         str(translation_y_phy),
     ]
+    image.SetSpacing(original_spacing)  # type: ignore[no-untyped-call]
     return tform
 
 
@@ -644,7 +650,10 @@ def generate_affine_flip_transform(image: sitk.Image, spacing: float, flip: str 
     SimpleITK.ParameterMap of flipping transformation (AffineTransform)
 
     """
+    if flip not in ("h", "v"):
+        raise ValueError(f"Invalid flip value: {flip!r} - use 'h' or 'v'.")
     tform = deepcopy(BASE_AFFINE_TRANSFORM)
+    original_spacing = image.GetSpacing()  # restored below so the caller's image is unchanged
     image.SetSpacing((spacing, spacing))
     bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=0)
     (rot_x_phy, rot_y_phy) = image.TransformContinuousIndexToPhysicalPoint(((bound_w - 1) / 2, (bound_h - 1) / 2))
@@ -660,6 +669,7 @@ def generate_affine_flip_transform(image: sitk.Image, spacing: float, flip: str 
 
     tform["TransformParameters"] = tform_params
 
+    image.SetSpacing(original_spacing)  # type: ignore[no-untyped-call]
     return tform
 
 
@@ -709,17 +719,15 @@ def wsireg_transforms_to_itk_composite(parameter_data):
     return composite_tform, reg_transforms
 
 
-def prepare_wsireg_transform_data(transform_data: str | dict | None) -> tuple:
+def prepare_wsireg_transform_data(transform_data: str | dict) -> tuple:
     """Prepare WsiReg transform data."""
+    if transform_data is None:
+        raise ValueError("Transform data must be a path or a dict, not None.")
     if isinstance(transform_data, str):
         transform_data = json_to_pmap_dict(transform_data)
 
-    if transform_data is not None:
-        (
-            composite_transform,
-            itk_transforms,
-        ) = wsireg_transforms_to_itk_composite(transform_data)
-        final_tform = itk_transforms[-1]
+    composite_transform, itk_transforms = wsireg_transforms_to_itk_composite(transform_data)
+    final_tform = itk_transforms[-1]
     return composite_transform, itk_transforms, final_tform
 
 

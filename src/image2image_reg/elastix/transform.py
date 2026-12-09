@@ -119,9 +119,11 @@ def transform_points_as_image(
     """
     target_pixel_size = seq.output_spacing[0] * MULTIPLIER
     x, y = _transform_original_from_um_to_px(x, y, in_px, source_pixel_size)
+    # coordinates are now in source pixels, so the coordinate image uses the source pixel spacing
+    scale = (source_pixel_size, source_pixel_size)
     indices = np.arange(len(x))
     image_of_index, index_of_coords, _, _ = _prepare_transform_coordinate_image(height, width, x, y)
-    image_of_index_transformed, _ = _transform_coordinate_image(seq, image_of_index)
+    image_of_index_transformed, _ = _transform_coordinate_image(seq, image_of_index, scale=scale)
     transformed_x, transformed_y, failed_mask = _cleanup_transform_coordinate_image(
         image_of_index_transformed,
         index_of_coords,
@@ -148,7 +150,7 @@ def transform_points_as_image(
                 x[failed_subset],
                 y[failed_subset],
             )
-            image_of_index_transformed, _ = _transform_coordinate_image(seq, image_of_index)
+            image_of_index_transformed, _ = _transform_coordinate_image(seq, image_of_index, scale=scale)
             transformed_x_, transformed_y_, failed_mask_in_subset = _cleanup_transform_coordinate_image(
                 image_of_index_transformed,
                 index_of_coords,
@@ -179,11 +181,11 @@ def _transform_coordinate_image(
     image_of_index: np.ndarray,
     scale: tuple[float, float] = (1, 1),
 ) -> tuple[np.ndarray, np.ndarray]:
-    # convert image to Image
-    import SimpleITK as sitk
+    """Resample an image of point indices onto the output grid of `seq` (the sequence is not modified).
 
-    # set output spacing
-    seq.set_output_spacing((0.163, 0.163))
+    `scale` is the (x, y) pixel spacing of `image_of_index`; the output uses the sequence's own output spacing.
+    """
+    import SimpleITK as sitk
 
     image_of_index = sitk.GetImageFromArray(image_of_index)
     image_of_index.SetSpacing((scale[0] / MULTIPLIER, scale[1] / MULTIPLIER))
@@ -438,6 +440,8 @@ def transform_attached_point(
         df_transformed.write_csv(output_path, separator=sep)
     elif path.suffix == ".parquet":
         df_transformed.write_parquet(output_path)
+    else:
+        raise ValueError(f"Invalid file extension: {path.suffix}")
     return Path(output_path)
 
 
@@ -471,7 +475,6 @@ def transform_attached_shape(
     # if value is equal to 1.0, then the coordinates are in pixels
     is_in_px = source_pixel_size != 1.0
 
-    _get_clip_func(transform_sequence, clip)
     if mode == "image":
         height, width = image_shape
         if height == 0 or width == 0:
@@ -612,9 +615,33 @@ def _transform_geojson_features(
 ) -> list[dict]:
     clip_func = _get_clip_func(transform_sequence, clip, as_px=as_px)
 
+    def _transform_ring(ring: list, silent_: bool) -> list | None:
+        """Transform a single ring, returning None if all of its points were removed by `clip_func`."""
+        x, y = np.array(ring).T
+        x, y = transform_points(
+            transform_sequence,
+            x,
+            y,
+            in_px=in_px,
+            as_px=as_px,
+            silent=silent_,
+            source_pixel_size=source_pixel_size,
+            clip_func=clip_func,
+        )
+        if x.size == 0:
+            return None
+        return np.round(np.c_[x, y], 3).tolist()
+
+    def _transform_polygon(polygon: list, silent_: bool) -> list | None:
+        """Transform polygon rings - drop emptied holes and the whole polygon if its exterior was removed."""
+        rings = [_transform_ring(ring, silent_) for ring in polygon]
+        if not rings or rings[0] is None:
+            return None
+        return [ring for ring in rings if ring is not None]
+
     result = []
+    n_removed = 0
     for feature in geojson_data:
-        # for feature in tqdm(geojson_data, desc="Transforming Features", leave=False, mininterval=1):
         geometry = feature["geometry"]
 
         # convert points
@@ -629,58 +656,33 @@ def _transform_geojson_features(
                 source_pixel_size=source_pixel_size,
                 clip_func=clip_func,
             )
+            if x.size == 0:
+                n_removed += 1
+                continue
             geometry["coordinates"] = [round(x[0], 3), round(y[0], 3)]
         # convert multi-points
         elif geometry["type"] == "MultiPoint":
-            xy = np.asarray(geometry["coordinates"])
-            x, y = xy[:, 0], xy[:, 1]
-            x, y = transform_points(
-                transform_sequence,
-                x,
-                y,
-                in_px=in_px,
-                as_px=as_px,
-                source_pixel_size=source_pixel_size,
-                clip_func=clip_func,
-            )
-            geometry["coordinates"] = np.round(np.c_[x, y], 3).tolist()
-
+            coordinates = _transform_ring(geometry["coordinates"], False)
+            if coordinates is None:
+                n_removed += 1
+                continue
+            geometry["coordinates"] = coordinates
         elif geometry["type"] == "Polygon":
-            for i, ring in enumerate(
-                tqdm(geometry["coordinates"], desc="Transforming Polygon", leave=False, mininterval=1, disable=True),
-            ):
-                x, y = np.array(ring).T
-                x, y = transform_points(
-                    transform_sequence,
-                    x,
-                    y,
-                    in_px=in_px,
-                    as_px=as_px,
-                    silent=False,
-                    source_pixel_size=source_pixel_size,
-                    clip_func=clip_func,
-                )
-                if x.size == 0:
-                    continue
-                geometry["coordinates"][i] = np.round(np.c_[x, y], 3).tolist()
+            coordinates = _transform_polygon(geometry["coordinates"], False)
+            if coordinates is None:
+                n_removed += 1
+                continue
+            geometry["coordinates"] = coordinates
         elif geometry["type"] == "MultiPolygon":
-            for j, polygon in enumerate(geometry["coordinates"]):
-                for i, ring in enumerate(tqdm(polygon, desc="Transforming MultiPolygon", leave=False, mininterval=1)):
-                    x, y = np.array(ring).T
-                    x, y = transform_points(
-                        transform_sequence,
-                        x,
-                        y,
-                        in_px=in_px,
-                        as_px=as_px,
-                        silent=True,
-                        source_pixel_size=source_pixel_size,
-                        clip_func=clip_func,
-                    )
-                    if x.size == 0:
-                        continue
-                    geometry["coordinates"][j][i] = np.round(np.c_[x, y], 3).tolist()
+            polygons = [_transform_polygon(polygon, True) for polygon in geometry["coordinates"]]
+            polygons = [polygon for polygon in polygons if polygon is not None]
+            if not polygons:
+                n_removed += 1
+                continue
+            geometry["coordinates"] = polygons
         result.append(feature)
+    if n_removed:
+        logger.warning(f"Removed {n_removed:,} features outside of the image - {len(result):,} were kept.")
     return result
 
 

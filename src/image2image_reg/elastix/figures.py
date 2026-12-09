@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from contextlib import suppress
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from loguru import logger
 from natsort import natsorted
 
 
@@ -84,7 +84,7 @@ def read_elastix_intermediate_transform_data(transform_txt: Path | str) -> dict[
 
     """
     elastix_transform_data = {}
-    with suppress(Exception):
+    try:
         with open(transform_txt) as f:
             transform_parameters = f.readlines()
 
@@ -96,6 +96,8 @@ def read_elastix_intermediate_transform_data(transform_txt: Path | str) -> dict[
             param = param.replace("(", "").replace(")", "").replace("\n", "").replace('"', "")
             param_name, param_vals = param.split(" ", 1)
             elastix_transform_data.update({param_name: param_vals})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Could not fully parse elastix transform file '{transform_txt}': {exc}")
     return elastix_transform_data
 
 
