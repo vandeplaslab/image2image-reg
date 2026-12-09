@@ -283,3 +283,23 @@ def test_load_cache_keeps_override_preprocessing(tmp_path, images):
     wrapper = ImageWrapper(modality, override)
     wrapper.load_cache(obj.cache_dir)
     assert wrapper.preprocessing is override
+
+
+def test_load_from_i2reg_accepts_legacy_config(tmp_path, images):
+    """O3: configs written before `pairwise` / `attachment_shapes` existed must still load."""
+    import json
+
+    obj = _make_project(tmp_path, images)
+    obj.add_registration_path("a", "b", transform=["rigid"])
+    obj.pairwise = True
+    obj.save()
+    config_path = obj.project_dir / ElastixReg.CONFIG_NAME
+    config = json.loads(config_path.read_text())
+    del config["pairwise"]
+    config["attachment_geojsons"] = config.pop("attachment_shapes", None)
+    config_path.write_text(json.dumps(config))
+
+    loaded = ElastixReg(project_dir=obj.project_dir, pairwise=True)
+    loaded.load_from_i2reg()
+    assert loaded.pairwise is False
+    assert loaded.registration_paths == {"a": ["b"]}

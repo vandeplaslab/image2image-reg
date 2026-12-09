@@ -307,16 +307,18 @@ class ElastixReg(Workflow):
 
     def load_from_i2reg(self, on_error: OnError = "raise", quick: bool = False) -> None:
         """Load data from image2image-reg project file."""
-        config: ElastixRegConfig = read_json_data(self.project_dir / self.CONFIG_NAME)
+        config: ElastixRegConfig = self._update_config_on_load(
+            read_json_data(self.project_dir / self.CONFIG_NAME), self.project_dir
+        )
         name = config.get("name")
         if name != self.project_dir.stem:
             name = self.project_dir.stem
             logger.trace(f"Name in config does not match directory name. Using '{name}' instead.")
         # restore parameters
         self.name = name
-        self.cache_images = config["cache_images"]
+        self.cache_images = config.get("cache_images", self.cache_images)
         self.pairwise = config["pairwise"]
-        self.merge_images = config["merge"]
+        self.merge_images = config.get("merge", self.merge_images)
 
         # add modality information
         with MeasureTimer() as timer:
