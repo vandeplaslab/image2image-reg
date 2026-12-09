@@ -602,6 +602,9 @@ class ElastixReg(Workflow):
             transform = [transform]
         validated = []
         for transform_ in transform:
+            # store enum members by name; a member is a dict and would be saved as the full parameter map
+            if isinstance(transform_, Registration):
+                transform_ = transform_.name
             try:
                 Registration.from_name(transform_)
             except (ValueError, TypeError):

@@ -408,3 +408,14 @@ def test_write_image_with_full_channel_names_and_subset_of_ids(tmp_path):
         assert 'Name="DAPI"' in tif.ome_metadata
         assert 'Name="CD8"' in tif.ome_metadata
         assert 'Name="CD3"' not in tif.ome_metadata
+
+
+def test_add_registration_path_stores_presets_by_name(tmp_path, images):
+    """Enum members must be stored by name so that the saved config reloads."""
+    from image2image_reg.elastix.registration import Registration
+
+    obj = _make_project(tmp_path, images)
+    obj.add_registration_path("a", "b", transform=[Registration.rigid, "nl-reduced"])
+    assert obj.registration_nodes[0]["params"] == ["rigid", "nl-reduced"]
+    obj.save()
+    assert ElastixReg.from_path(obj.project_dir).registration_nodes[0]["params"] == ["rigid", "nl-reduced"]
