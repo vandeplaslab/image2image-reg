@@ -1833,8 +1833,8 @@ class ElastixReg(Workflow):
         filename = f"{modality_key}_registered" if rename else Path(modality.path).name
 
         transform_seq = None
-        original_size_applied = False
-        # handle any spatial pre-processing
+        # handle any spatial pre-processing. The original-size transform only undoes the modality's own crop, so it is
+        # never applied on its own: an edge-only crop (target preprocessing override) leaves this modality unchanged.
         if modality.preprocessing and (
             modality.preprocessing.rotate_counter_clockwise != 0
             or modality.preprocessing.flip
@@ -1847,29 +1847,17 @@ class ElastixReg(Workflow):
             if cache_extra is not None and not initial_transform:
                 message = f"Preparation transforms are missing for {modality_key}."
                 raise ValueError(message)
-            original_size_transform = None
-            if to_original_size:
+            transform_seq = _to_transform_sequence(initial_transform)
+            if transform_seq is None:
+                logger.warning(f"No cached preparation transforms for {modality_key}; exporting it untransformed.")
+
+            elif to_original_size and modality.is_cropped():
+                # fall back to the transform stored during registration when the cache does not have it
                 original_size_transform = ImageWrapper.load_original_size_transform(
                     modality, self.cache_dir, extra=cache_extra
-                )
-                self.original_size_transforms[modality_key] = original_size_transform
-
-            transform_seq = _to_transform_sequence(initial_transform)
-            if original_size_transform:
-                original_size_transform_seq = _to_transform_sequence(original_size_transform)
-                if transform_seq:
-                    transform_seq.append(original_size_transform_seq)
-                else:
-                    transform_seq = original_size_transform_seq
-                original_size_applied = True
-
-        # handle original (unless it was already applied above)
-        if to_original_size and not original_size_applied and self.original_size_transforms.get(modality_key, None):
-            original_size_transform_seq = _original_size_transform_sequence(self.original_size_transforms[modality_key])
-            if transform_seq:
-                transform_seq.append(original_size_transform_seq)
-            else:
-                transform_seq = original_size_transform_seq
+                ) or self.original_size_transforms.get(modality_key)
+                if original_size_transform:
+                    transform_seq.append(_original_size_transform_sequence(original_size_transform))
 
         # handle down-sampling
         if modality.preprocessing and modality.preprocessing.downsample > 1 and transform_seq:

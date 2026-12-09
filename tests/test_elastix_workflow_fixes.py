@@ -303,3 +303,32 @@ def test_load_from_i2reg_accepts_legacy_config(tmp_path, images):
     loaded.load_from_i2reg()
     assert loaded.pairwise is False
     assert loaded.registration_paths == {"a": ["b"]}
+
+
+def test_not_registered_edge_only_crop_is_exported_untransformed(tmp_path, images):
+    """O6: a crop that only exists in the edge override must not shift the not-registered target."""
+    obj = _make_project(tmp_path, images)
+    crop = Preprocessing.basic()
+    crop.use_crop = True
+    crop.crop_bbox = (20, 10, 80, 60)
+    wrapper = obj._preprocess_image(obj.modalities["b"], crop, max_registration_pixels=None)
+    assert wrapper.original_size_transform
+    obj.original_size_transforms["b"] = wrapper.original_size_transform
+
+    _, transform_seq, _ = obj._prepare_not_registered_transform("b")
+    assert transform_seq is None
+    assert obj.original_size_transforms["b"] == wrapper.original_size_transform
+
+
+def test_not_registered_missing_cache_keeps_stored_original_size(tmp_path, images):
+    """O6: a missing cache must not erase the original-size transform stored during registration."""
+    obj = _make_project(tmp_path, images)
+    modality = obj.modalities["b"]
+    modality.preprocessing.use_crop = True
+    modality.preprocessing.crop_bbox = (20, 10, 80, 60)
+    stored = [{"Size": ["1", "1"]}]
+    obj.original_size_transforms["b"] = stored
+
+    _, transform_seq, _ = obj._prepare_not_registered_transform("b")
+    assert transform_seq is None  # no crop transform, so the original-size transform is not applied on its own
+    assert obj.original_size_transforms["b"] is stored
