@@ -381,7 +381,8 @@ class ImageWrapper:
                 self.image = sitk.ReadImage(str(filename))
                 self.initial_transforms = read_json_data(filename_with_suffix(filename, "initial", ".json"))
             logger.trace(f"Loaded image from cache: {filename} for {self.modality.name}")
-            if filename_with_suffix(filename, "preprocessing", ".json").exists():
+            # don't replace an explicit (edge-override) preprocessing with the modality-level one
+            if self.preprocessing is None and filename_with_suffix(filename, "preprocessing", ".json").exists():
                 self.preprocessing = Preprocessing(
                     **read_json_data(filename_with_suffix(filename, "preprocessing", ".json")),
                 )

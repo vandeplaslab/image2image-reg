@@ -293,6 +293,9 @@ class Workflow:
         for _, points_dict in self.attachment_points.items():
             if points_dict["attach_to"] == old_name:
                 points_dict["attach_to"] = new_name
+        # rename merge modalities
+        for merge_name, modalities in self.merge_modalities.items():
+            self.merge_modalities[merge_name] = [new_name if name == old_name else name for name in modalities]
         logger.trace(f"Renamed modality '{old_name}' to '{new_name}'.")
 
     def is_attachment(self, modality: str) -> bool:
@@ -302,7 +305,7 @@ class Workflow:
     def has_attachments(self, name: str | None = None) -> bool:
         """Return True if there are any attachments."""
         if name:
-            return (
+            return bool(
                 self.get_attachment_list(name, "image")
                 or self.get_attachment_list(name, "geojson")
                 or self.get_attachment_list(name, "points")
@@ -437,7 +440,8 @@ class Workflow:
                 preprocessing.mask_bbox = mask_bbox
             if preprocessing.mask_polygon is None and mask_polygon is not None:
                 preprocessing.mask_polygon = mask_polygon
-            if not preprocessing.transform_mask and transform_mask:
+            # only apply the default when the caller did not explicitly set `transform_mask` on the preprocessing
+            if "transform_mask" not in preprocessing.model_fields_set:
                 preprocessing.transform_mask = transform_mask
             if preprocessing.method is None and method:
                 preprocessing.method = method
@@ -493,6 +497,13 @@ class Workflow:
                 if points_dict["attach_to"] == modality.name:
                     to_remove_points.append(name)
             [self.attachment_points.pop(name) for name in to_remove_points]
+            # remove from merge modalities, dropping groups that become empty
+            for merge_name in list(self.merge_modalities):
+                modalities = [name for name in self.merge_modalities[merge_name] if name != modality.name]
+                if modalities:
+                    self.merge_modalities[merge_name] = modalities
+                else:
+                    self.merge_modalities.pop(merge_name)
 
             # sub-models handle this
             self._remove_modality(modality)

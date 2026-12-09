@@ -10,6 +10,8 @@ from loguru import logger
 
 from image2image_reg.models import BoundingBox
 
+SUPPORTED_MERGE_FORMATS = ("ome-tiff", "ome-tiff-by-plane")
+
 
 def merge(
     name: str,
@@ -21,14 +23,25 @@ def merge(
     channel_ids: list[int] | None = None,
     overwrite: bool = False,
 ) -> Path:
-    """Merge multiple images."""
+    """Merge multiple images into a single OME-TIFF.
+
+    Returns the path to the merged image. If it already exists and `overwrite` is False, it is not re-written.
+    Only OME-TIFF output is supported.
+    """
     from image2image_io.models.merge import MergeImages
     from image2image_io.readers import get_simple_reader
     from image2image_io.writers.merge_tiff_writer import MergeOmeTiffWriter
-    # from image2image_reg.wrapper import ImageWrapper
+
+    if fmt not in SUPPORTED_MERGE_FORMATS:
+        raise ValueError(f"Unsupported format '{fmt}'. Supported formats: {SUPPORTED_MERGE_FORMATS}.")
 
     paths = [Path(path) for path in paths]
     output_dir = Path(output_dir)
+    output_path = output_dir / f"{name}_merged-registered"
+    output_file = output_dir / f"{output_path.name}.ome.tiff"
+    if output_file.exists() and not overwrite:
+        logger.info(f"Merged image already exists ({output_file}). Skipping.")
+        return output_file
 
     crop_bbox = BoundingBox(*crop_bbox) if crop_bbox else None  # type: ignore[assignment]
 
@@ -49,11 +62,10 @@ def merge(
     crop_mask = crop_bbox.to_mask(image_shape) if crop_bbox else None  # type: ignore[attr-defined]
     if crop_bbox:
         crop_bbox.to_file(name, output_dir, image_shape)  # type: ignore[attr-defined]
-    output_path = output_dir / f"{name}_merged-registered"
     merge_obj = MergeImages(paths, pixel_sizes, channel_names=channel_names)
     writer = MergeOmeTiffWriter(merge_obj, crop_mask=crop_mask)
     with MeasureTimer() as timer:
-        writer.merge_write_image_by_plane(
+        output_file = writer.merge_write_image_by_plane(
             output_path.name,
             reader_names,
             output_dir=output_dir,
@@ -61,4 +73,4 @@ def merge(
             channel_ids=channel_ids,
         )
     logger.info(f"Merged images in {timer()}.")
-    return path
+    return output_file
