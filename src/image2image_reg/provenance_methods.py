@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from imspy_core.provenance.methods import Describer, MethodContext, join_words, short_name
+import typing as ty
+
+if ty.TYPE_CHECKING:
+    from imspy_core.provenance.methods import Describer, MethodContext
+
+# imspy-core is optional: it loads this module through its entry point, so runtime imports are done lazily.
 
 TRANSFORMS = {
     "EulerTransform": "rigid (Euler) transform",
@@ -44,6 +49,8 @@ def _parameter_map(name: str) -> str:
 
 def describe_add_path(ctx: MethodContext) -> str | None:
     """Describe `i2reg elastix add-path`: source, target, intermediate image and chained parameter maps."""
+    from imspy_core.provenance.methods import join_words
+
     source, target = ctx.param("source"), ctx.param("target")
     registrations = ctx.values("registration")
     if not source or not target or not registrations:
@@ -68,6 +75,8 @@ def describe_add_path(ctx: MethodContext) -> str | None:
 
 def describe_register(ctx: MethodContext) -> str:
     """Describe `i2reg elastix register`: running the registration paths of a project."""
+    from imspy_core.provenance.methods import join_words, short_name
+
     projects = [short_name(value) for value in ctx.values("project_dir")]
     scope = f" '{join_words(projects)}'" if projects else ""
     text = f"Images of the registration project{scope} were co-registered with elastix along the registration paths"

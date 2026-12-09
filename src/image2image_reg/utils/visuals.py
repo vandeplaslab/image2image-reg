@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import suppress
 
 import colour
-import numba as nb
 import numpy as np
 from image2image_io.utils.utilities import get_shape_of_image, guess_rgb
 from scipy.spatial import distance
@@ -13,8 +12,7 @@ from skimage import exposure
 from skimage.color import lab2rgb, rgb2gray, rgb2lab
 
 
-@nb.njit(fastmath=True, cache=True)
-def blend_colors(img: np.ndarray, colors: np.ndarray, scale_by: str):
+def _blend_colors(img: np.ndarray, colors: np.ndarray, scale_by: str):
     """Color an image by blending.
 
     Parameters
@@ -65,6 +63,14 @@ def blend_colors(img: np.ndarray, colors: np.ndarray, scale_by: str):
             blended_img[..., j] += channel_color * relative_img * blending
 
     return blended_img
+
+
+
+def blend_colors(img: np.ndarray, colors: np.ndarray, scale_by: str) -> np.ndarray:
+    """Color an image by blending (numba-compiled version of `_blend_colors`, see its docstring)."""
+    import numba as nb
+
+    return nb.njit(fastmath=True, cache=True)(_blend_colors)(img, colors, scale_by)
 
 
 def jzazbz_cmap(luminosity: float = 0.012, colorfulness: float = 0.02, max_h: float = 260) -> np.ndarray:
