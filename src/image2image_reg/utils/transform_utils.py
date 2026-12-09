@@ -221,8 +221,7 @@ def _convert_df_to_geojson(
             return group[0]
         return group
 
-    failed = False
-    geojson_data, geojson_data_fixed = [], []
+    geojson_data = []
     for unique_index, dff in tqdm(
         df.group_by("unique_index", maintain_order=True),
         desc="Converting to GeoJSON",
@@ -286,18 +285,36 @@ def _convert_df_to_geojson(
         # skip broken geometries
         if not geometry or not geometry.get("coordinates"):
             continue
-        if not failed:
+        # only (multi-)polygons can be fixed, other geometries are kept as they are
+        if geometry["type"] in ("Polygon", "MultiPolygon"):
+            geometry = _drop_degenerate_rings(geometry)
+            if geometry is None:
+                logger.trace(f"Skipped shape {unique_index} as clipping left no valid exterior ring.")
+                continue
             try:
-                # only (multi-)polygons can be fixed, other geometries are kept as they are
-                fixed_geometry = geometry
-                if geometry["type"] in ("Polygon", "MultiPolygon"):
-                    fixed_geometry = mapping(make_valid(shape(geometry)))
-                geojson_data_fixed.append({"type": "Feature", **kws, "geometry": fixed_geometry, "properties": prop})
-            except Exception:
-                failed = True
-                logger.warning("Failed to automatically fix shape to GeoJSON.")
+                geometry = mapping(make_valid(shape(geometry)))
+            except Exception:  # keep this shape as it is, but still fix the others
+                logger.warning(f"Failed to automatically fix shape {unique_index} in GeoJSON.")
         geojson_data.append({"type": "Feature", **kws, "geometry": geometry, "properties": prop})
-    return geojson_data if failed else geojson_data_fixed
+    return geojson_data
+
+
+def _drop_degenerate_rings(geometry: dict) -> dict | None:
+    """Drop rings with fewer than 3 distinct points; return None when no polygon keeps its exterior ring."""
+
+    def _is_ring(ring: list) -> bool:
+        return len({tuple(point) for point in ring}) >= 3
+
+    def _polygon(rings: list) -> list | None:
+        if not rings or not _is_ring(rings[0]):
+            return None
+        return [rings[0], *(ring for ring in rings[1:] if _is_ring(ring))]
+
+    if geometry["type"] == "Polygon":
+        rings = _polygon(geometry["coordinates"])
+        return None if rings is None else {"type": "Polygon", "coordinates": rings}
+    polygons = [rings for rings in map(_polygon, geometry["coordinates"]) if rings is not None]
+    return {"type": "MultiPolygon", "coordinates": polygons} if polygons else None
 
 
 def _clip_noop(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:

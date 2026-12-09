@@ -182,3 +182,24 @@ def test_blend_colors_compiles_once_and_matches_python() -> None:
     colors = np.eye(3)
     np.testing.assert_allclose(blend_colors(img, colors, "image"), _blend_colors(img, colors, "image"))
     assert _compiled_blend_colors() is _compiled_blend_colors()
+
+
+def test_geojson_clipped_exterior_is_dropped_and_others_still_fixed():
+    """Clipping that removes a polygon's exterior must not disable fixing of the other shapes."""
+    import polars as pl
+
+    square = [[0, 0], [20, 0], [20, 20], [0, 20], [0, 0]]
+    hole = [[5, 5], [10, 5], [10, 10], [5, 10], [5, 5]]
+    bowtie = [[0, 0], [10, 10], [10, 0], [0, 10], [0, 0]]
+    features = [
+        _feature({"type": "Polygon", "coordinates": [square, hole]}, "clipped"),
+        _feature({"type": "Polygon", "coordinates": [[[0, 0], [1, 1], [0, 0]]]}, "degenerate"),
+        _feature({"type": "Polygon", "coordinates": [bowtie]}, "bowtie"),
+    ]
+    df, n_to_prop = _convert_geojson_to_df(features, is_px=True)
+    # simulate clipping: the exterior of the first polygon lies outside of the image
+    first = df["unique_index"].min()
+    df = df.filter(~((pl.col("unique_index") == first) & (pl.col("outer") == 0)))
+    result = _convert_df_to_geojson(df, as_px=True, target_pixel_size=1.0, n_to_prop=n_to_prop)
+    assert [f["properties"]["name"] for f in result] == ["bowtie"]
+    assert shape(result[0]["geometry"]).is_valid
