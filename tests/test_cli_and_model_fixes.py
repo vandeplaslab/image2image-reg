@@ -332,6 +332,15 @@ def test_export_length_mismatch(key: str) -> None:
     """Names/colors must match channel ids."""
     with pytest.raises(ValidationError):
         Export(channel_ids=[0, 1], **{key: ["a"]})
+    with pytest.raises(ValidationError):
+        Export(channel_ids=[0, 3], **{key: ["a", "b", "c"]})
+
+
+@pytest.mark.parametrize("key", ["channel_names", "channel_colors"])
+def test_export_accepts_full_per_image_lists(key: str) -> None:
+    """Older configs store names/colors for every channel of the image together with a subset of channel ids."""
+    export = Export(channel_ids=[0, 2], **{key: ["a", "b", "c"]})
+    assert getattr(export, key) == ["a", "b", "c"]
 
 
 def test_export_to_dict_has_no_deprecation_warning() -> None:

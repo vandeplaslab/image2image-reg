@@ -27,11 +27,13 @@ class Export(BaseModel):
 
     @model_validator(mode="after")
     def _validate_lengths(self) -> Export:
-        if self.channel_ids is not None:
+        # names/colors are either one per selected channel or the full per-image list indexed by channel id
+        if self.channel_ids:
             for key in ("channel_names", "channel_colors"):
                 values = getattr(self, key)
-                if values is not None and len(values) != len(self.channel_ids):
+                if values is not None and len(values) != len(self.channel_ids) and len(values) <= max(self.channel_ids):
                     raise ValueError(
-                        f"Number of {key} ({len(values)}) must match number of channel_ids ({len(self.channel_ids)}).",
+                        f"Number of {key} ({len(values)}) must match number of channel_ids ({len(self.channel_ids)})"
+                        f" or cover every channel id (up to {max(self.channel_ids)}).",
                     )
         return self
