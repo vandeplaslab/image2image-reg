@@ -121,6 +121,36 @@ def _load_project(path: PathLike, valis: bool = False) -> ElastixReg | ValisReg:
     return (ValisReg if valis else ElastixReg).from_path(path)
 
 
+zoom_ = click.option(
+    "--zoom/--no_zoom",
+    help="Also export full-resolution, zoomed-in crops of each registration path to 'Overlap/zoom'.",
+    is_flag=True,
+    default=False,
+    show_default=True,
+)
+
+
+# noinspection PyUnusedLocal
+def arg_split_zoom_rois(
+    ctx: click.Context, param: click.Parameter, value: ty.Sequence[str] | None
+) -> list[tuple[float, float, float, float]] | None:
+    """Parse repeated 'x,y,width,height' zoom regions (in um)."""
+    if not value:
+        return None
+    rois = []
+    for item in value:
+        try:
+            x, y, width, height = (float(arg.strip()) for arg in item.split(","))
+        except ValueError:
+            message = f"Zoom region '{item}' must be 'x,y,width,height'."
+            raise click.BadParameter(message, ctx=ctx, param=param) from None
+        if width <= 0 or height <= 0:
+            message = f"Zoom region '{item}' must have positive size."
+            raise click.BadParameter(message, ctx=ctx, param=param)
+        rois.append((x, y, width, height))
+    return rois
+
+
 @click.group("elastix", cls=GroupedGroup)
 def elastix() -> None:
     """Elastix whole-slide image registration."""
@@ -670,6 +700,7 @@ def _preprocess(path: PathLike, n_parallel: int, overwrite: bool = False) -> Pat
 @write_registered_
 @fmt_
 @write_
+@zoom_
 @click.option(
     "--histogram_match/--no_histogram_match",
     help="Match image histograms before co-registering - this might improve co-registration.",
@@ -692,6 +723,7 @@ def register_cmd(
     project_dir: ty.Sequence[str],
     max_registration_pixels: int,
     histogram_match: bool,
+    zoom: bool,
     write: bool,
     fmt: WriterMode,
     write_registered: bool,
@@ -714,6 +746,7 @@ def register_cmd(
         project_dir,
         histogram_match=histogram_match,
         max_registration_pixels=max_registration_pixels,
+        zoom=zoom,
         write_images=write,
         fmt=fmt,
         write_registered=write_registered,
@@ -753,11 +786,13 @@ def register_runner(
     viewer: bool = False,
     overwrite: bool = False,
     native_resolution: bool = False,
+    zoom: bool = False,
 ) -> None:
     """Register images."""
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
         Parameter("Max registration pixels", "--max_registration_pixels", max_registration_pixels),
+        Parameter("Zoomed preview", "--zoom/--no_zoom", zoom),
         Parameter("Write images", "--write/--no_write", write_images),
         Parameter("Output format", "-f/--fmt", fmt),
         Parameter("Write registered images", "--write_registered/--no_write_registered", write_registered),
@@ -781,6 +816,7 @@ def register_runner(
         _register,
         histogram_match=histogram_match,
         max_registration_pixels=max_registration_pixels,
+        zoom=zoom,
         write_images=write_images,
         fmt=fmt,
         write_registered=write_registered,
@@ -823,13 +859,14 @@ def _register(
     viewer: bool = False,
     overwrite: bool = False,
     native_resolution: bool = False,
+    zoom: bool = False,
 ) -> PathLike:
     from image2image_reg.workflows.elastix import ElastixReg
 
     obj = ElastixReg.from_path(path)
     obj.set_logger()
     obj.register(histogram_match=histogram_match, max_registration_pixels=max_registration_pixels)
-    obj.preview()
+    obj.preview(zoom=zoom)
     if write_images:
         obj.write(
             fmt=fmt,
@@ -861,25 +898,71 @@ def _register(
     default=-1,
     show_default=True,
 )
+@click.option(
+    "--zoom_roi",
+    "zoom_rois",
+    help="Zoom region as 'x,y,width,height' in um, relative to the top-left corner of the registered target image."
+    " Can be specified multiple times; replaces the automatically selected regions.",
+    type=click.STRING,
+    callback=arg_split_zoom_rois,
+    multiple=True,
+)
+@click.option(
+    "--zoom_size",
+    help="Width and height (px) of automatically selected zoom regions, at the target's native resolution.",
+    type=click.IntRange(16, 2048),
+    default=512,
+    show_default=True,
+)
+@click.option(
+    "--n_zoom",
+    help="Number of automatically selected zoom regions per registration path.",
+    type=click.IntRange(1, 64),
+    default=4,
+    show_default=True,
+)
+@zoom_
 @project_path_multi_
 @elastix.command("preview", help_group="Execute", context_settings=ALLOW_EXTRA_ARGS)
-def preview_cmd(project_dir: ty.Sequence[str], pyramid: int, overwrite: bool = False) -> None:
+def preview_cmd(
+    project_dir: ty.Sequence[str],
+    pyramid: int,
+    zoom: bool,
+    n_zoom: int,
+    zoom_size: int,
+    zoom_rois: list[tuple[float, float, float, float]] | None,
+    overwrite: bool = False,
+) -> None:
     """Create preview of registered images."""
-    preview_runner(project_dir, pyramid, overwrite)
+    preview_runner(project_dir, pyramid, overwrite, zoom=zoom, n_zoom=n_zoom, zoom_size=zoom_size, zoom_rois=zoom_rois)
 
 
-def preview_runner(paths: ty.Sequence[str], pyramid: int, overwrite: bool = False, valis: bool = False) -> None:
-    """Register images."""
+def preview_runner(
+    paths: ty.Sequence[str],
+    pyramid: int,
+    overwrite: bool = False,
+    valis: bool = False,
+    zoom: bool = False,
+    n_zoom: int = 4,
+    zoom_size: int = 512,
+    zoom_rois: list[tuple[float, float, float, float]] | None = None,
+) -> None:
+    """Create preview of registered images, optionally with zoomed-in full-resolution crops."""
+    zoom = zoom or bool(zoom_rois)
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
         Parameter("Pyramid level", "-l/--pyramid", pyramid),
+        Parameter("Zoom", "--zoom/--no_zoom", zoom),
+        Parameter("Number of zoom regions", "--n_zoom", n_zoom),
+        Parameter("Zoom size", "--zoom_size", zoom_size),
+        Parameter("Zoom regions", "--zoom_roi", zoom_rois),
         Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
 
     for path in paths:
         obj = _load_project(path, valis)
         obj.set_logger()
-        obj.preview(pyramid, overwrite)
+        obj.preview(pyramid, overwrite, zoom=zoom, n_zoom=n_zoom, zoom_size=zoom_size, zoom_rois=zoom_rois)
 
 
 @overwrite_
