@@ -8,32 +8,6 @@ from scipy import ndimage
 from skimage.filters import threshold_otsu
 
 
-def _normalize(image: np.ndarray) -> np.ndarray:
-    """Scale image to 0-1 using the 1st and 99th percentile."""
-    image = image.astype(np.float32)
-    low, high = np.percentile(image, (1, 99))
-    if high <= low:
-        return np.zeros_like(image)
-    return np.clip((image - low) / (high - low), 0, 1)
-
-
-def _to_foreground_intensity(image: np.ndarray, is_rgb: bool) -> np.ndarray:
-    """Convert image to a single 2D channel where tissue is bright and background is dark."""
-    if is_rgb:
-        # brightfield: tissue is darker and/or more saturated than the (white) background
-        rgb = image[..., :3].astype(np.float32)
-        if rgb.max() > 1:
-            rgb /= 255.0 if rgb.max() <= 255 else rgb.max()
-        darkness = 1 - rgb.mean(axis=-1)
-        c_max, c_min = rgb.max(axis=-1), rgb.min(axis=-1)
-        saturation = (c_max - c_min) / (c_max + 1e-6)
-        return np.maximum(darkness, saturation)
-    if image.ndim == 3:
-        # fluorescence: channels-first, use max projection of normalized channels
-        return np.max([_normalize(channel) for channel in image], axis=0)
-    return _normalize(image)
-
-
 def _dilate(mask: np.ndarray, radius: float) -> np.ndarray:
     """Dilate mask by `radius` pixels using a Euclidean distance transform."""
     if radius <= 0 or not mask.any():
@@ -50,23 +24,22 @@ def _erode(mask: np.ndarray, radius: float) -> np.ndarray:
 
 def generate_tissue_mask(
     image: np.ndarray,
-    is_rgb: bool | None = None,
+    dark_tissue: bool = False,
     expand_px: float = 0.0,
     min_size_px: float = 0.0,
     smooth_px: float = 2.0,
 ) -> np.ndarray:
-    """Generate a coarse binary mask of the tissue in an image.
+    """Generate a coarse binary mask of the tissue in a single-channel (e.g. pre-processed) image.
 
-    The image is converted to a single channel (brightfield: darkness/saturation, fluorescence: max projection),
-    smoothed and thresholded with Otsu. Small objects are removed, holes are filled, the outline is smoothed by
-    morphological closing and the mask is finally expanded beyond the tissue.
+    The image is smoothed and thresholded with Otsu. Nearby fragments are merged by morphological closing, small
+    objects are removed, holes are filled and the mask is finally expanded beyond the tissue.
 
     Parameters
     ----------
     image : np.ndarray
-        2D grayscale, RGB(A) (Y, X, 3/4) or channels-first multichannel (C, Y, X) image.
-    is_rgb : bool, optional
-        Whether the image is a brightfield RGB image. If None, it is guessed from the shape.
+        2D image.
+    dark_tissue : bool
+        If True, tissue is darker than the background (e.g. brightfield image that was not inverted).
     expand_px : float
         Distance (in pixels) by which the mask is expanded beyond the detected tissue.
     min_size_px : float
@@ -77,12 +50,13 @@ def generate_tissue_mask(
     Returns
     -------
     np.ndarray
-        Boolean mask with the same (Y, X) shape as the image.
+        Boolean mask with the same shape as the image.
     """
-    image = np.asarray(image)
-    if is_rgb is None:
-        is_rgb = image.ndim == 3 and image.shape[-1] in (3, 4)
-    intensity = _to_foreground_intensity(image, is_rgb)
+    intensity = np.asarray(image, dtype=np.float32)
+    if intensity.ndim != 2:
+        raise ValueError(f"Expected a 2D image, got shape {intensity.shape}.")
+    if dark_tissue:
+        intensity = intensity.max() - intensity
     if smooth_px > 0:
         intensity = ndimage.gaussian_filter(intensity, sigma=smooth_px)
     if intensity.max() <= intensity.min():

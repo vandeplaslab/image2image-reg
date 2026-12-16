@@ -13,7 +13,7 @@ def _disk(shape: tuple[int, int], center: tuple[int, int], radius: int) -> np.nd
     return (yy - center[0]) ** 2 + (xx - center[1]) ** 2 <= radius**2
 
 
-def _fluorescence(shape=(200, 200), seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+def _bright_tissue(shape=(200, 200), seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
     """Bright tissue disk on a dark, noisy background."""
     rng = np.random.default_rng(seed)
     tissue = _disk(shape, (100, 100), 50)
@@ -21,9 +21,9 @@ def _fluorescence(shape=(200, 200), seed: int = 0) -> tuple[np.ndarray, np.ndarr
     return image.astype(np.float32), tissue
 
 
-def test_fluorescence_single_object():
-    image, tissue = _fluorescence()
-    mask = generate_tissue_mask(image, is_rgb=False, smooth_px=1)
+def test_single_object():
+    image, tissue = _bright_tissue()
+    mask = generate_tissue_mask(image, smooth_px=1)
     assert mask.shape == tissue.shape
     assert mask.dtype == bool
     # mask closely matches the tissue
@@ -31,62 +31,56 @@ def test_fluorescence_single_object():
     assert (mask & ~tissue).sum() / tissue.sum() < 0.05
 
 
-def test_multichannel_uses_all_channels():
-    shape = (200, 200)
-    left, right = _disk(shape, (100, 50), 30), _disk(shape, (100, 150), 30)
-    image = np.stack([left * 100.0, right * 5000.0]).astype(np.float32)
-    mask = generate_tissue_mask(image, is_rgb=False, smooth_px=1)
-    assert mask[100, 50] and mask[100, 150]
-    assert len(mask_to_polygons(mask)) == 2
-
-
-def test_rgb_brightfield_dark_tissue_on_white():
-    shape = (200, 200)
-    tissue = _disk(shape, (100, 100), 50)
-    image = np.full((*shape, 3), 245, dtype=np.uint8)
-    image[tissue] = (200, 120, 180)  # pinkish H&E-like
-    mask = generate_tissue_mask(image, smooth_px=1)  # RGB guessed from shape
+def test_dark_tissue_on_light_background():
+    image, tissue = _bright_tissue()
+    image = 255 - image
+    mask = generate_tissue_mask(image, dark_tissue=True, smooth_px=1)
     assert (mask & tissue).sum() / tissue.sum() > 0.95
     assert not mask[5, 5]
 
 
+def test_requires_2d_image():
+    with pytest.raises(ValueError, match="2D"):
+        generate_tissue_mask(np.zeros((10, 10, 3)))
+
+
 def test_small_objects_removed():
-    image, _ = _fluorescence()
+    image, _ = _bright_tissue()
     image[_disk(image.shape, (10, 10), 2)] = 200  # small debris
-    mask = generate_tissue_mask(image, is_rgb=False, smooth_px=1, min_size_px=10)
+    mask = generate_tissue_mask(image, smooth_px=1, min_size_px=10)
     assert not mask[10, 10]
     assert mask[100, 100]
     assert len(mask_to_polygons(mask)) == 1
 
 
 def test_holes_filled():
-    image, _ = _fluorescence()
+    image, _ = _bright_tissue()
     image[_disk(image.shape, (100, 100), 10)] = 10
-    mask = generate_tissue_mask(image, is_rgb=False, smooth_px=1)
+    mask = generate_tissue_mask(image, smooth_px=1)
     assert mask[100, 100]
 
 
 def test_expansion_grows_mask():
-    image, _ = _fluorescence()
-    base = generate_tissue_mask(image, is_rgb=False, smooth_px=1)
-    expanded = generate_tissue_mask(image, is_rgb=False, smooth_px=1, expand_px=10)
+    image, _ = _bright_tissue()
+    base = generate_tissue_mask(image, smooth_px=1)
+    expanded = generate_tissue_mask(image, smooth_px=1, expand_px=10)
     assert expanded.sum() > base.sum()
     assert (expanded & base).sum() == base.sum()
     # pixel 8 px outside the tissue edge is covered after expansion
     assert not base[100, 158] and expanded[100, 158]
 
 
-def test_nearby_objects_merge_with_smoothing():
+def test_separate_objects_and_merging_with_smoothing():
     shape = (200, 200)
     image = np.zeros(shape, dtype=np.float32)
     image[50:150, 40:98] = 100
     image[50:150, 102:160] = 100
-    assert len(mask_to_polygons(generate_tissue_mask(image, is_rgb=False, smooth_px=0))) == 2
-    assert len(mask_to_polygons(generate_tissue_mask(image, is_rgb=False, smooth_px=4))) == 1
+    assert len(mask_to_polygons(generate_tissue_mask(image, smooth_px=0))) == 2
+    assert len(mask_to_polygons(generate_tissue_mask(image, smooth_px=4))) == 1
 
 
 def test_constant_image_returns_empty():
-    mask = generate_tissue_mask(np.full((50, 50), 7, dtype=np.uint8), is_rgb=False)
+    mask = generate_tissue_mask(np.full((50, 50), 7, dtype=np.uint8))
     assert not mask.any()
     assert mask_to_polygons(mask) == []
 
