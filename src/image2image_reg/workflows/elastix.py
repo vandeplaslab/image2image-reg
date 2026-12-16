@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 import time
 import typing as ty
@@ -47,6 +48,21 @@ CONFIG.only_last_pyramid = False
 
 # formats that `ElastixReg.write` can actually produce
 SUPPORTED_WRITE_FORMATS: tuple[WriterMode, ...] = ("ome-tiff", "ome-tiff-by-plane")
+
+
+def _spatial_frame(preprocessing: Preprocessing | None) -> dict[str, ty.Any]:
+    """Return the pre-processing settings that define the frame an image is registered in.
+
+    Downsampling and masks are left out: elastix works in physical units, so they do not move the frame.
+    """
+    if preprocessing is None:
+        return {}
+    frame = preprocessing.model_dump(
+        include={"rotate_counter_clockwise", "flip", "translate_x", "translate_y", "affine"},
+    )
+    if preprocessing.is_cropped():
+        frame.update(preprocessing.model_dump(include={"crop_bbox", "crop_polygon"}))
+    return frame
 
 
 class ElastixReg(Workflow):
@@ -234,6 +250,7 @@ class ElastixReg(Workflow):
                 errors.append(f"❌ Modality '{name}' has been defined but isn't being registered.")
         errors.extend(self._check_registration_paths_exist())
         errors.extend(self._check_through_modalities())
+        errors.extend(self._check_chain_spatial_frames())
 
         # log errors
         if log and errors:
@@ -257,13 +274,49 @@ class ElastixReg(Workflow):
         return errors
 
     def _check_through_modalities(self) -> list[str]:
-        """Return errors for 'through' modalities that are not registered themselves."""
+        """Return errors for 'through' modalities that are not registered themselves or don't lead to the target."""
         errors = []
-        for targets in self.registration_paths.values():
+        for source, targets in self.registration_paths.items():
             if len(targets) == 2:
                 modality = self.get_modality(name=targets[0])
                 if modality is not None and not self._is_being_registered(modality, check_target=False):
                     errors.append(f"❌ Through modality '{targets[0]}' has been defined but isn't being registered.")
+                    continue
+                # the through modality must itself be registered (directly or via others) to the final target
+                chain = self.transform_path_map.get(source) or []
+                if not self.pairwise and chain and chain[-1]["target"] != targets[-1]:
+                    errors.append(
+                        f"❌ The registration path of '{source}' does not reach '{targets[-1]}' because through"
+                        f" modality '{targets[0]}' isn't registered to '{targets[-1]}'.",
+                    )
+        return errors
+
+    def _check_chain_spatial_frames(self) -> list[str]:
+        """Return errors for intermediate modalities whose spatial pre-processing differs between two hops.
+
+        Only the initial transform of the first modality in a chain is applied, so an intermediate modality must be
+        cropped, flipped, rotated and translated the same way as the target of one hop and the source of the next.
+        """
+        errors: list[str] = []
+        nodes = {(n["modalities"]["source"], n["modalities"]["target"]): n for n in self.registration_nodes}
+        for edges in self.transform_path_map.values():
+            for incoming, outgoing in itertools.pairwise(edges):
+                name = incoming["target"]
+                modality = self.modalities.get(name)
+                incoming_node = nodes.get((incoming["source"], incoming["target"]))
+                outgoing_node = nodes.get((outgoing["source"], outgoing["target"]))
+                if modality is None or incoming_node is None or outgoing_node is None:
+                    continue
+                as_target = incoming_node["target_preprocessing"] or modality.preprocessing
+                as_source = outgoing_node["source_preprocessing"] or modality.preprocessing
+                if _spatial_frame(as_target) != _spatial_frame(as_source):
+                    error = (
+                        f"❌ Modality '{name}' is cropped, flipped, rotated or translated differently as the target of"
+                        f" '{incoming['source']}' than as the source of the '{name}' to '{outgoing['target']}'"
+                        f" registration, so the chained transform would be wrong."
+                    )
+                    if error not in errors:
+                        errors.append(error)
         return errors
 
     def validate(self, allow_not_registered: bool = True, require_paths: bool = False) -> tuple[bool, list[str]]:
@@ -289,8 +342,12 @@ class ElastixReg(Workflow):
             errors.append("❌ No registration paths have been added.")
             logger.error(errors[-1])
 
-        # check whether all registration paths exist
-        for error in self._check_registration_paths_exist():
+        # check whether all registration paths exist and chain consistently
+        for error in (
+            self._check_registration_paths_exist()
+            + self._check_through_modalities()
+            + self._check_chain_spatial_frames()
+        ):
             errors.append(error)
             logger.error(error)
 
@@ -308,9 +365,6 @@ class ElastixReg(Workflow):
                         f"✅ Modality pair {edge['modalities']['source']} - {edge['modalities']['target']} "
                         f"has been registered.",
                     )
-
-            # check through modalities
-            errors.extend(self._check_through_modalities())
         return self._finalize_validation(errors)
 
     def load_from_i2reg(self, on_error: OnError = "raise", quick: bool = False) -> None:
@@ -678,6 +732,8 @@ class ElastixReg(Workflow):
         """Add registration node."""
         # create the registration path
         self.registration_paths[source] = [target] if not through else [through, target]
+        # a source has a single registration path, so drop the node of any previous path from it
+        self.registration_nodes[:] = [n for n in self.registration_nodes if n["modalities"]["source"] != source]
 
         # setup override pre-processing
         source_preprocessing, target_preprocessing = None, None
@@ -717,6 +773,8 @@ class ElastixReg(Workflow):
             transform_path_modalities = self.find_registration_path(key, value[-1])
             if not transform_path_modalities:
                 raise ValueError(f"Could not find registration path from {key} to {value[-1]}.")
+            # the path ends at the final target, so its own outgoing registration is not part of this chain
+            transform_path_modalities = transform_path_modalities[:-1]
             if self.pairwise:
                 transform_path_modalities = transform_path_modalities[:1]
             transform_edges: list[SourceTargetPair] = []
@@ -788,6 +846,7 @@ class ElastixReg(Workflow):
         histogram_match: bool = False,
         max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
         minimum_pyramid_size: int | None = None,
+        initialize_with_mask: bool = False,
     ) -> tuple[TransformSequence, TransformSequence | None]:
         """Co-register images."""
         from image2image_reg.elastix.registration_utils import (
@@ -807,6 +866,7 @@ class ElastixReg(Workflow):
                 histogram_match=histogram_match,
                 max_registration_pixels=None,
                 minimum_pyramid_size=minimum_pyramid_size,
+                initialize_with_mask=initialize_with_mask,
             )
             # convert transformation to something readable
             transforms = [sitk_pmap_to_dict(tf) for tf in transform]
@@ -839,32 +899,37 @@ class ElastixReg(Workflow):
             self.preprocessed_cache["iterations"][key] = iteration_data
         logger.info(f"Generated figures for {key} in {timer}.")
 
-    def _collate_transformations(self) -> dict[str, dict]:
+    def _collate_transformations(self, strict: bool = False) -> dict[str, dict]:
+        """Chain the registered edges of each registration path into one transform sequence per modality.
+
+        A path with a missing hop is never returned as a shorter chain: it raises when `strict` is set, otherwise the
+        modality is skipped with a warning.
+        """
         transforms = {}
         edge_modality_pairs = [v["modalities"] for v in self.registration_nodes]
         for modality, edges in self.transform_path_map.items():
+            if not edges:
+                continue
+            edge_transforms: list[TransformPair] = [
+                self.registration_nodes[edge_modality_pairs.index(edge)]["transforms"] for edge in edges
+            ]
+            missing = [edge for edge, edge_transform in zip(edges, edge_transforms, strict=True) if not edge_transform]
+            if missing:
+                message = f"No registration data for {missing} in the registration path of '{modality}'."
+                if strict:
+                    raise ValueError(message)
+                logger.warning(f"{message} Skipping '{modality}'.")
+                continue
+
+            initial = edge_transforms[0]["initial"]
             full_tform_seq = TransformSequence()
-            for index, edge in enumerate(edges):
-                registered_edge_transform: TransformPair = self.registration_nodes[edge_modality_pairs.index(edge)][
-                    "transforms"
-                ]
-                if not registered_edge_transform:
-                    logger.warning(f"No registration data for {edge} (not in 'registered_edge_transform'}}.")
-                    continue
-                if index == 0:
-                    transforms[modality] = {
-                        f"initial-{edges[index]['source']}": registered_edge_transform["initial"],
-                        f"{str(index).zfill(3)}-to-{edges[index]['target']}": registered_edge_transform["registration"],
-                    }
-                    if registered_edge_transform["initial"]:
-                        full_tform_seq.append(registered_edge_transform["initial"])
-                    full_tform_seq.append(registered_edge_transform["registration"])
-                else:
-                    transforms[modality][f"{str(index).zfill(3)}-to-{edges[index]['target']}"] = (
-                        registered_edge_transform["registration"]
-                    )
-                    full_tform_seq.append(registered_edge_transform["registration"])
-                transforms[modality]["full-transform-seq"] = full_tform_seq
+            if initial:
+                full_tform_seq.append(initial)
+            transforms[modality] = {f"initial-{edges[0]['source']}": initial}
+            for index, (edge, edge_transform) in enumerate(zip(edges, edge_transforms, strict=True)):
+                transforms[modality][f"{str(index).zfill(3)}-to-{edge['target']}"] = edge_transform["registration"]
+                full_tform_seq.append(edge_transform["registration"])
+            transforms[modality]["full-transform-seq"] = full_tform_seq
         return transforms
 
     def _remove_modality(self, modality: Modality) -> None:
@@ -931,8 +996,27 @@ class ElastixReg(Workflow):
         histogram_match: bool = False,
         max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
         minimum_pyramid_size: int | None = None,
+        initialize_with_mask: bool = False,
     ) -> None:
-        """Co-register images, optionally limiting coarse levels for small inputs."""
+        """Co-register images.
+
+        Parameters
+        ----------
+        n_parallel : int
+            Number of parallel pre-processing workers.
+        preprocess_first : bool
+            Pre-process all images before registering.
+        histogram_match : bool
+            Match image histograms before co-registering.
+        max_registration_pixels : int, optional
+            Maximum pixels per registration input. Values less than one disable this cap.
+        minimum_pyramid_size : int, optional
+            Drop coarse pyramid levels whose smallest side would be below this size.
+        initialize_with_mask : bool
+            Keep elastix's automatic initialization when the target has a mask. Elastix then maps the centre of the
+            target mask onto the centre of the moving image (or of its mask). Off by default, which starts the first
+            registration from the identity whenever the target has a mask.
+        """
         # TODO: add multi-core support
         self.set_logger()
         # check whether registration nodes have been specified
@@ -941,6 +1025,9 @@ class ElastixReg(Workflow):
         if self.is_registered:
             logger.info("Project has already been registered.")
             return
+        errors = self._check_through_modalities() + self._check_chain_spatial_frames()
+        if errors:
+            raise ValueError("Cannot register the project:\n" + "\n".join(errors))
 
         self.save(registered=False)
         if preprocess_first:
@@ -990,6 +1077,7 @@ class ElastixReg(Workflow):
                 histogram_match=histogram_match,
                 max_registration_pixels=max_registration_pixels,
                 minimum_pyramid_size=minimum_pyramid_size,
+                initialize_with_mask=initialize_with_mask,
             )
             edge["transforms"] = {"registration": registration, "initial": initial}
             edge["registered"] = True
@@ -999,7 +1087,7 @@ class ElastixReg(Workflow):
             self._generate_figures(source, target, registration_dir)
 
         # collect transformations
-        self.transformations = self._collate_transformations()
+        self.transformations = self._collate_transformations(strict=True)
         # save transformations
         self.save_transformations()
         self.save(registered=True)

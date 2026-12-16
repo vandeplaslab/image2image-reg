@@ -156,6 +156,7 @@ def register_2d_images(
     return_image: bool = False,
     max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
     minimum_pyramid_size: int | None = None,
+    initialize_with_mask: bool = False,
 ) -> list[dict[str, list[str]]] | tuple[list[dict[str, list[str]]], sitk.Image]:
     """Register 2D images with multiple models and return a list of elastix transformation maps.
 
@@ -178,6 +179,10 @@ def register_2d_images(
         Maximum pixels per registration input. Values less than one disable this cap.
     minimum_pyramid_size : int, optional
         Limit coarse pyramid levels to this minimum side length for small inputs.
+    initialize_with_mask : bool
+        Keep automatic transform initialization when the target has a mask. Elastix then maps the centre of the
+        target mask onto the centre of the moving image (or of its mask). When False, a target mask starts the first
+        registration from the identity.
 
     Returns
     -------
@@ -266,7 +271,7 @@ def register_2d_images(
                         pmap.pop("MaximumStepLength", None)
             if idx == 0:
                 pmap["WriteResultImage"] = ["true"] if return_image else ["false"]
-                if fixed_mask is not None:
+                if fixed_mask is not None and not initialize_with_mask:
                     pmap["AutomaticTransformInitialization"] = ["false"]
                 else:
                     pmap["AutomaticTransformInitialization"] = ["true"]
