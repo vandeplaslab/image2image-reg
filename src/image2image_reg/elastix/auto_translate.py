@@ -15,10 +15,10 @@ if ty.TYPE_CHECKING:
     from image2image_reg.models import Modality, Preprocessing
 
 
-MAGIC_MAX_REGISTRATION_PIXELS = 1_000_000
+AUTO_TRANSLATE_MAX_REGISTRATION_PIXELS = 1_000_000
 """Maximum pixels used by interactive translation estimation."""
 
-MAGIC_MIN_PHASE_RESPONSE = 0.1
+AUTO_TRANSLATE_MIN_PHASE_RESPONSE = 0.1
 """Minimum phase-correlation response accepted for an automatic overlap."""
 
 _ERROR_NOT_2D = "Auto-translation estimation requires two-dimensional images."
@@ -101,7 +101,7 @@ def estimate_translation(
     moving_preprocessing: Preprocessing,
     fixed_preprocessing: Preprocessing,
     *,
-    max_registration_pixels: int = MAGIC_MAX_REGISTRATION_PIXELS,
+    max_registration_pixels: int = AUTO_TRANSLATE_MAX_REGISTRATION_PIXELS,
 ) -> tuple[float, float]:
     """Estimate the physical translation that aligns a moving image to a fixed image.
 
@@ -129,6 +129,6 @@ def estimate_translation(
         max_registration_pixels,
     )
     shift, response = cv2.phaseCorrelate(_phase_features(moving), _phase_features(fixed))
-    if response < MAGIC_MIN_PHASE_RESPONSE:
+    if response < AUTO_TRANSLATE_MIN_PHASE_RESPONSE:
         raise ValueError(_ERROR_LOW_CONFIDENCE)
     return float(-shift[0] * spacing[0]), float(-shift[1] * spacing[1])

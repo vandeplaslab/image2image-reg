@@ -10,10 +10,10 @@ import numpy as np
 import pytest
 import SimpleITK as sitk
 
-from image2image_reg.elastix.magic import (
+from image2image_reg.elastix.auto_translate import (
     _ERROR_LOW_CONFIDENCE,
     _ERROR_NO_DETAIL,
-    MAGIC_MAX_REGISTRATION_PIXELS,
+    AUTO_TRANSLATE_MAX_REGISTRATION_PIXELS,
     _resample_to_common_grid,
     estimate_translation,
 )
@@ -61,7 +61,7 @@ def _install_fake_wrapper(
             self.image = sitk.GetImageFromArray(image)
             self.image.SetSpacing((spacing, spacing))
 
-    monkeypatch.setattr("image2image_reg.elastix.magic.ImageWrapper", FakeWrapper)
+    monkeypatch.setattr("image2image_reg.elastix.auto_translate.ImageWrapper", FakeWrapper)
     return wrappers
 
 
@@ -83,7 +83,7 @@ def test_estimate_translation_uses_snapshots_and_returns_physical_shift(monkeypa
     assert wrappers[0].preprocessing.translate_y == 0
     assert wrappers[1].preprocessing.translate_x == 25
     assert wrappers[1].preprocessing.translate_y == -15
-    assert all(wrapper.max_registration_pixels == MAGIC_MAX_REGISTRATION_PIXELS for wrapper in wrappers)
+    assert all(wrapper.max_registration_pixels == AUTO_TRANSLATE_MAX_REGISTRATION_PIXELS for wrapper in wrappers)
 
 
 def test_estimate_translation_propagates_requested_pixel_cap(monkeypatch: pytest.MonkeyPatch) -> None:
