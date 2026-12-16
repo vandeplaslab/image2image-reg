@@ -521,12 +521,21 @@ class ImageWrapper:
         pixel_size: float | None = None,
         image_shape: tuple[int, int] | None = None,
     ) -> sitk.Image:
-        """Make mask from bounding box."""
+        """Make mask from bounding box or polygon.
+
+        The coordinates are in full-resolution pixels. When the mask is drawn onto the (pre-processed) registration
+        image, they are rescaled to its pixel size, which can be larger due to downsampling or the pixel cap.
+        """
         if image_shape is None:
             # should be height, width
             image_shape = self.image.GetSize()[::-1] if self.image else self.reader.image_shape
         if pixel_size is None:
-            pixel_size = self.image.GetSpacing()[0] if self.image else self.modality.pixel_size
+            if self.image:
+                pixel_size = self.image.GetSpacing()[0]
+                full_resolution_pixel_size = float(self.reader.resolution or self.modality.pixel_size or 1.0)
+                bbox = bbox.scaled(full_resolution_pixel_size / pixel_size)
+            else:
+                pixel_size = self.modality.pixel_size
         mask = bbox.to_sitk_image(image_shape, pixel_size)
         mask.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
         kind = "bbox" if isinstance(bbox, BoundingBox) else "polygon"

@@ -83,6 +83,10 @@ class Polygon(MaskMixin):
         mask[filled > 0] = value
         return mask
 
+    def scaled(self, factor: float) -> Polygon:
+        """Return a copy with coordinates multiplied by `factor` (e.g. to convert between pixel sizes)."""
+        return Polygon([np.asarray(xy) * factor for xy in self.xy])
+
     def as_str(self) -> str:
         """Stringify bounding box."""
         return f"Polygon({len(self.xy)})"
@@ -138,6 +142,15 @@ class BoundingBox(MaskMixin):
             return mask
         mask[y : y + height, x : x + width] = value
         return mask
+
+    def scaled(self, factor: float) -> BoundingBox:
+        """Return a copy with coordinates multiplied by `factor` (e.g. to convert between pixel sizes)."""
+        return BoundingBox(
+            x=[round(x * factor) for x in self.x],
+            y=[round(y * factor) for y in self.y],
+            width=[max(1, round(width * factor)) for width in self.width],
+            height=[max(1, round(height * factor)) for height in self.height],
+        )
 
     def as_str(self) -> str:
         """Stringify bounding box."""

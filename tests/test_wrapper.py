@@ -284,3 +284,39 @@ class TestImageWrapper:
         assert wrapper.image.GetDimension() == 3
         assert wrapper.image.GetSize() == (4, 5, 5)
         assert wrapper.image.GetSpacing() == (4.0, 4.0, 1.0)
+
+
+@pytest.mark.parametrize("kind", ["polygon", "bbox"])
+@pytest.mark.parametrize("transform_mask", [False, True])
+@pytest.mark.parametrize(
+    ("downsample", "max_registration_pixels"),
+    [(1, None), (2, None), (4, None), (1, 30_000)],
+)
+def test_mask_in_full_resolution_pixels_matches_downsampled_image(
+    tmp_path, kind: str, transform_mask: bool, downsample: int, max_registration_pixels: int | None
+) -> None:
+    """Masks are stored in full-resolution pixels and must cover the same region after downsampling or capping."""
+    import tifffile
+
+    path = tmp_path / "tissue.tiff"
+    array = np.zeros((400, 600), dtype=np.uint8)
+    array[80:240, 120:360] = 200
+    tifffile.imwrite(path, array)
+    if kind == "polygon":
+        mask_kws = {"mask_polygon": [np.array([[120, 80], [360, 80], [360, 240], [120, 240]])]}
+    else:
+        mask_kws = {"mask_bbox": (120, 80, 240, 160)}
+    preprocessing = Preprocessing.fluorescence(
+        use_mask=True, transform_mask=transform_mask, downsample=downsample, **mask_kws
+    )
+    modality = Modality(name="tissue", path=path, pixel_size=1.0, preprocessing=preprocessing)
+
+    wrapper = ImageWrapper(modality, quiet=True)
+    wrapper.preprocess(max_registration_pixels=max_registration_pixels)
+
+    image = sitk.GetArrayFromImage(wrapper.image)
+    tissue = image > image.max() / 2
+    mask = sitk.GetArrayFromImage(wrapper.mask) > 0
+    assert mask.shape == tissue.shape
+    assert wrapper.image.GetSpacing()[0] > 1 or (downsample == 1 and max_registration_pixels is None)
+    assert (tissue & mask).sum() / (tissue | mask).sum() > 0.95
