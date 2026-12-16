@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import SimpleITK as sitk
 
-from image2image_reg.models import Preprocessing
+from image2image_reg.models import Modality, Preprocessing
 from image2image_reg.preprocessing.convert import numpy_to_sitk_image
 from image2image_reg.preprocessing.step import (
     PREPROCESSOR_REGISTER,
@@ -255,3 +255,83 @@ def test_preprocess_spatial_downsamples_mask():
     assert image.GetSize() == (4, 4)
     assert mask is not None
     assert mask.GetSize() == (4, 4)
+
+
+def _structured_array(size: int = 1024) -> np.ndarray:
+    """Image with a slowly varying background, small bright/dark blobs and noise."""
+    rng = np.random.default_rng(0)
+    y, x = np.mgrid[:size, :size]
+    array = 60 + 80 * x / size + 40 * np.sin(y / size * 3)
+    for _ in range(200):
+        cx, cy, r = rng.integers(0, size), rng.integers(0, size), rng.integers(4, 15)
+        array[max(cy - r, 0) : cy + r, max(cx - r, 0) : cx + r] += rng.choice([-50, 60])
+    array += rng.normal(0, 8, array.shape)
+    return np.clip(array, 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize("mode", ["sharp", "smooth", "blackhat", "tophat", "bilateral"])
+def test_preprocess_background_subtract(mode):
+    from image2image_reg.utils.preprocessing import preprocess
+
+    image = sitk.GetImageFromArray(_structured_array(256))
+    result, _mask, _transforms, _original_size_transform = preprocess(
+        image, None, Preprocessing(background_subtract=mode), 1.0, False, []
+    )
+    array = sitk.GetArrayFromImage(result)
+    assert array.shape == (256, 256)
+    assert array.dtype == np.uint8
+    assert array.any(), "background removal should not remove everything"
+
+
+@pytest.mark.parametrize("mode", ["sharp", "smooth", "blackhat", "tophat"])
+def test_remove_background_independent_of_resolution(mode):
+    """Removing the background of a downscaled image (preview) matches downscaling the full-resolution result."""
+    import cv2
+
+    from image2image_reg.enums import BackgroundSubtractType
+    from image2image_reg.utils.preprocessing import remove_background
+
+    factor = 4
+    full = _structured_array(1024)
+    small = cv2.resize(full, None, fx=1 / factor, fy=1 / factor, interpolation=cv2.INTER_AREA)
+    mode = BackgroundSubtractType(mode)
+    result_full = sitk.GetArrayFromImage(remove_background(sitk.GetImageFromArray(full), mode, 1.0))
+    result_small = sitk.GetArrayFromImage(remove_background(sitk.GetImageFromArray(small), mode, float(factor)))
+    result_full = cv2.resize(result_full, result_small.shape[::-1], interpolation=cv2.INTER_AREA)
+    assert np.corrcoef(result_full.ravel(), result_small.ravel())[0, 1] > 0.9
+
+
+def test_preprocess_background_subtract_after_downsample(monkeypatch):
+    from image2image_reg.utils import preprocessing as module
+
+    calls = []
+    remove_background = module.remove_background
+
+    def _spy(image, mode, pixel_size):
+        calls.append((image.GetSize(), pixel_size))
+        return remove_background(image, mode, pixel_size)
+
+    monkeypatch.setattr(module, "remove_background", _spy)
+    image = sitk.GetImageFromArray(_structured_array(256))
+    mask = sitk.GetImageFromArray(np.ones((256, 256), dtype=np.uint8))
+    preprocessing = Preprocessing(background_subtract="sharp", downsample=2, use_mask=True, transform_mask=True)
+    result, mask, _transforms, _original_size_transform = module.preprocess(image, mask, preprocessing, 0.5, False, [])
+    # background removal runs on the downsampled image, with its pixel size
+    assert calls == [((128, 128), 1.0)]
+    # downsampling must happen exactly once
+    assert result.GetSize() == (128, 128)
+    assert result.GetSpacing() == (1.0, 1.0)
+    assert mask is not None
+    assert mask.GetSize() == (128, 128)
+
+
+def test_preprocessing_hash_includes_background_version(monkeypatch):
+    from image2image_reg import wrapper
+    from image2image_reg.wrapper import ImageWrapper
+
+    modality = Modality(name="test", path="test.tiff", preprocessing=Preprocessing(background_subtract="sharp"))
+    plain = Modality(name="test", path="test.tiff", preprocessing=Preprocessing())
+    hash_bg, hash_plain = ImageWrapper.preprocessing_hash(modality), ImageWrapper.preprocessing_hash(plain)
+    monkeypatch.setattr(wrapper, "BACKGROUND_SUBTRACT_VERSION", -1)
+    assert ImageWrapper.preprocessing_hash(modality) != hash_bg
+    assert ImageWrapper.preprocessing_hash(plain) == hash_plain

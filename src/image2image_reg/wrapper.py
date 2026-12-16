@@ -16,7 +16,7 @@ from koyo.typing import PathLike
 from loguru import logger
 
 from image2image_reg._typing import OnError
-from image2image_reg.constants import DEFAULT_MAX_REGISTRATION_PIXELS
+from image2image_reg.constants import BACKGROUND_SUBTRACT_VERSION, DEFAULT_MAX_REGISTRATION_PIXELS
 from image2image_reg.models import BoundingBox, Modality, Polygon, Preprocessing
 from image2image_reg.preprocessing.convert import sitk_image_to_itk_image
 
@@ -303,9 +303,10 @@ class ImageWrapper:
         """Hash of the preprocessing parameters."""
         if preprocessing is None and modality.preprocessing is None:
             return hash_parameters(n_in_hash=6)
-        if preprocessing:
-            return hash_parameters(n_in_hash=6, **preprocessing.dict())
-        return hash_parameters(n_in_hash=6, **modality.preprocessing.dict())
+        params = (preprocessing or modality.preprocessing).dict()
+        if params.get("background_subtract") not in (None, "none"):
+            params["background_subtract_version"] = BACKGROUND_SUBTRACT_VERSION
+        return hash_parameters(n_in_hash=6, **params)
 
     @staticmethod
     def get_cache_path(

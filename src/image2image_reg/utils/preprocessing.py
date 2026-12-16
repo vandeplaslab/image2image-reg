@@ -26,6 +26,14 @@ from image2image_reg.enums import BackgroundSubtractType, ImageType
 from image2image_reg.models import Preprocessing
 from image2image_reg.models.bbox import BoundingBox
 
+# Background removal kernel diameters in micrometers. They are converted to pixels using the pixel size of the image
+# being processed, so the small preview image and the full registration image are processed the same way.
+BACKGROUND_NOISE_DIAMETER_UM = 250.0
+BACKGROUND_BLACKHAT_DIAMETER_UM = 100.0
+BACKGROUND_TOPHAT_DIAMETER_UM = 40.0
+# Larger kernels are applied to a downscaled copy of the image so that the kernel is at most this many pixels wide.
+BACKGROUND_MAX_KERNEL_PX = 15
+
 
 def _sitk_to_numpy(image: sitk.Image, as_uint8: bool = False) -> tuple[np.ndarray, tuple[float, float]]:
     spacing = image.GetSpacing()
@@ -348,51 +356,121 @@ def remove_background_rolling_ball(image: sitk.Image) -> sitk.Image:
     return _numpy_to_sitk(image, spacing)
 
 
-def remove_background_blackhat(image: sitk.Image, size: int = 15) -> sitk.Image:
-    """Remove background using black tophat algorithm."""
-    image, spacing = _sitk_to_numpy(image)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
-    image = cv2.morphologyEx(image, cv2.MORPH_BLACKHAT, kernel)
-    return _numpy_to_sitk(image, spacing)
+def _estimate_background(array: np.ndarray, diameter_um: float, pixel_size: float, operation: int) -> np.ndarray:
+    """Estimate the background of an image with a morphological opening or closing.
 
+    The kernel diameter is given in micrometers, so the result does not depend on the resolution of the image. Large
+    kernels are applied to a downscaled copy (so that the kernel is at most `BACKGROUND_MAX_KERNEL_PX` wide) and the
+    estimate is upscaled back to the original size, which keeps the cost low for whole-slide images.
 
-def remove_background_tophat(image: sitk.Image, size: int = 5) -> sitk.Image:
-    """Remove background using white tophat algorithm."""
-    image, spacing = _sitk_to_numpy(image)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
-    image = cv2.morphologyEx(image, cv2.MORPH_TOPHAT, kernel)
-    return _numpy_to_sitk(image, spacing)
+    The copy is made by averaging on purpose. That removes the noise before the opening/closing, so the estimate sits
+    near the local mean instead of the noise envelope (part of the noise floor is clipped to zero). Unlike the exact
+    operation, this makes the result almost independent of resolution, so the preview matches the registration image.
+    Min/max-pooling would follow the exact operation more closely but match the preview less well.
 
+    Parameters
+    ----------
+    array
+        2D image.
+    diameter_um
+        Diameter of the structuring element in micrometers. Structures smaller than this are not part of the background.
+    pixel_size
+        Pixel size of `array` in micrometers.
+    operation
+        Either `cv2.MORPH_OPEN` (bright structures on dark background) or `cv2.MORPH_CLOSE` (dark on bright).
 
-def remove_background_noise(image: sitk.Image, bg_radius: int = 51, denoise_h: int = 5) -> sitk.Image:
+    Returns
+    -------
+    background
+        Background estimate with the same shape and dtype as `array`.
     """
-    General background removal for a noisy 2D image.
-    - bg_radius: size of structures you consider "background" (bigger -> smoother background)
-    - denoise_h: strength for NLMeans denoising (bigger -> more smoothing)
-    Returns: enhanced_uint8.
+    kernel_px = diameter_um / max(pixel_size, 1e-6)
+    height, width = array.shape[:2]
+    scale = min(1.0, BACKGROUND_MAX_KERNEL_PX / kernel_px)
+    small = array
+    if scale < 1.0:
+        small_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        small = cv2.resize(array, small_size, interpolation=cv2.INTER_AREA)
+    size = max(3, round(kernel_px * scale) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    background = cv2.morphologyEx(small, operation, kernel)
+    if small is not array:
+        background = cv2.resize(background, (width, height), interpolation=cv2.INTER_LINEAR)
+    return background
+
+
+def remove_background_blackhat(
+    image: sitk.Image, pixel_size: float, diameter_um: float = BACKGROUND_BLACKHAT_DIAMETER_UM
+) -> sitk.Image:
+    """Keep dark structures smaller than `diameter_um` (black top-hat), removing the bright background."""
+    array, spacing = _sitk_to_numpy(image)
+    background = _estimate_background(array, diameter_um, pixel_size, cv2.MORPH_CLOSE)
+    array = cv2.subtract(background, array)
+    return _numpy_to_sitk(array, spacing)
+
+
+def remove_background_tophat(
+    image: sitk.Image, pixel_size: float, diameter_um: float = BACKGROUND_TOPHAT_DIAMETER_UM
+) -> sitk.Image:
+    """Keep bright structures smaller than `diameter_um` (white top-hat), removing the dark background."""
+    array, spacing = _sitk_to_numpy(image)
+    background = _estimate_background(array, diameter_um, pixel_size, cv2.MORPH_OPEN)
+    array = cv2.subtract(array, background)
+    return _numpy_to_sitk(array, spacing)
+
+
+def remove_background_noise(
+    image: sitk.Image,
+    pixel_size: float,
+    diameter_um: float = BACKGROUND_NOISE_DIAMETER_UM,
+    smooth: bool = False,
+) -> sitk.Image:
+    """Remove a slowly varying background and speckle noise from a 2D image.
+
+    Parameters
+    ----------
+    image
+        Single-channel image.
+    pixel_size
+        Pixel size of `image` in micrometers.
+    diameter_um
+        Structures larger than this (in micrometers) are treated as background.
+    smooth
+        If True, the result is additionally smoothed with a small Gaussian blur.
     """
-    image, spacing = _sitk_to_numpy(image)
-    # Mild speckle reduction (keeps edges)
-    image = cv2.medianBlur(image, 3)
-    # Estimate smooth background using morphological opening
-    k = max(3, int(bg_radius) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    bg = cv2.morphologyEx(image, cv2.MORPH_OPEN, kernel)
-    # Subtract background
-    image = cv2.subtract(image, bg)
-    # Denoise the residual (grain removal)
-    image = cv2.fastNlMeansDenoising(image, None, h=denoise_h, templateWindowSize=7, searchWindowSize=21)
-    return _numpy_to_sitk(image, spacing)
+    array, spacing = _sitk_to_numpy(image)
+    # mild speckle reduction (keeps edges)
+    array = cv2.medianBlur(array, 3)
+    background = _estimate_background(array, diameter_um, pixel_size, cv2.MORPH_OPEN)
+    array = cv2.subtract(array, background)
+    if smooth:
+        array = cv2.GaussianBlur(array, (0, 0), 1.0)
+    return _numpy_to_sitk(array, spacing)
 
 
-def remove_background_noise_sharp(image: sitk.Image) -> sitk.Image:
-    """Remove background noise."""
-    return remove_background_noise(image, bg_radius=31, denoise_h=1)
+def remove_background(image: sitk.Image, mode: BackgroundSubtractType, pixel_size: float) -> sitk.Image:
+    """Remove the background of a single-channel image.
 
-
-def remove_background_noise_smooth(image: sitk.Image) -> sitk.Image:
-    """Remove background noise."""
-    return remove_background_noise(image, bg_radius=31, denoise_h=5)
+    Parameters
+    ----------
+    image
+        Single-channel image.
+    mode
+        Background removal method.
+    pixel_size
+        Pixel size of `image` in micrometers, used to convert the kernel sizes from micrometers to pixels.
+    """
+    if mode == BackgroundSubtractType.SHARP:
+        return remove_background_noise(image, pixel_size)
+    if mode == BackgroundSubtractType.SMOOTH:
+        return remove_background_noise(image, pixel_size, smooth=True)
+    if mode == BackgroundSubtractType.BLACKHAT:
+        return remove_background_blackhat(image, pixel_size)
+    if mode == BackgroundSubtractType.TOPHAT:
+        return remove_background_tophat(image, pixel_size)
+    if mode == BackgroundSubtractType.BILATERAL:
+        return bilateral_filter(image)
+    return image
 
 
 def denoise_general(image: sitk.Image, h: int = 12) -> sitk.Image:
@@ -424,16 +502,14 @@ def background_subtract(image: sitk.Image) -> sitk.Image:
     return _numpy_to_sitk(image, spacing)
 
 
-def preprocess_intensity(
-    image: sitk.Image,
-    preprocessing: Preprocessing,
-    pixel_size: float,
-    is_rgb: bool,
-) -> sitk.Image:
-    """Preprocess image intensity data to single channel image."""
+def _has_background_subtract(preprocessing: Preprocessing) -> bool:
+    return bool(preprocessing.background_subtract) and preprocessing.background_subtract != BackgroundSubtractType.NONE
+
+
+def reduce_to_single_plane(image: sitk.Image, preprocessing: Preprocessing) -> sitk.Image:
+    """Cast the image and reduce multi-channel images to a single plane (maximum or mean intensity projection)."""
     with MeasureTimer() as timer:
         image = convert_and_cast(image, preprocessing)
-        # reduction to a single channel
         if preprocessing.max_intensity_projection and image.GetDepth() > 1:
             image = sitk_max_int_proj(image)
             logger.trace(f"Maximum intensity projection applied in {timer(since_last=True)} ({image.GetSize()})")
@@ -443,25 +519,24 @@ def preprocess_intensity(
             # mean projection returns a float image, so convert it again
             image = convert_and_cast(image, preprocessing)
             logger.trace(f"Mean intensity projection applied in {timer(since_last=True)} ({image.GetSize()})")
-        # background removal
-        try:
-            if preprocessing.background_subtract == BackgroundSubtractType.SHARP:
-                image = remove_background_noise_sharp(image)
-                logger.trace(f"Background (sharp) removed in {timer(since_last=True)}")
-            elif preprocessing.background_subtract == BackgroundSubtractType.SMOOTH:
-                image = remove_background_noise_smooth(image)
-                logger.trace(f"Background removed (smooth) in {timer(since_last=True)}")
-            elif preprocessing.background_subtract == BackgroundSubtractType.BLACKHAT:
-                image = remove_background_blackhat(image)
-                logger.trace(f"Background removed (blackhat) in {timer(since_last=True)}")
-            elif preprocessing.background_subtract == BackgroundSubtractType.TOPHAT:
-                image = remove_background_tophat(image)
-                logger.trace(f"Background removed (whitehat) in {timer(since_last=True)}")
-            elif preprocessing.background_subtract == BackgroundSubtractType.BILATERAL:
-                image = bilateral_filter(image)
-                logger.trace(f"Background removed (bilateral) in {timer(since_last=True)}")
-        except cv2.error as e:
-            logger.warning(f"OpenCV error during background subtraction: {e}")
+    return image
+
+
+def preprocess_intensity(
+    image: sitk.Image,
+    preprocessing: Preprocessing,
+    pixel_size: float,
+    is_rgb: bool,
+) -> sitk.Image:
+    """Preprocess image intensity data to single channel image.
+
+    `pixel_size` must be the pixel size of `image`, since background removal kernels are defined in micrometers.
+    """
+    image = reduce_to_single_plane(image, preprocessing)
+    with MeasureTimer() as timer:
+        if _has_background_subtract(preprocessing):
+            image = remove_background(image, preprocessing.background_subtract, pixel_size)
+            logger.trace(f"Background removed ({preprocessing.background_subtract}) in {timer(since_last=True)}")
         # contrast enhancement
         if preprocessing.equalize_histogram:
             # image = equalize_histogram(image)
@@ -534,6 +609,18 @@ def compute_mask_to_bbox(mask: sitk.Image, mask_padding: int = 100) -> BoundingB
     return BoundingBox(x_min, y_min, x_width, y_height)
 
 
+def downsample_image(
+    image: sitk.Image, mask: sitk.Image | None, pixel_size: float, factor: int
+) -> tuple[sitk.Image, sitk.Image | None, float]:
+    """Downsample image (and mask) by an integer factor, returning them with the new pixel size."""
+    image.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
+    image = sitk.Shrink(image, (factor, factor))  # type: ignore[no-untyped-call]
+    if mask is not None:
+        mask.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
+        mask = sitk.Shrink(mask, (factor, factor))  # type: ignore[no-untyped-call]
+    return image, mask, image.GetSpacing()[0]  # type: ignore[no-untyped-call]
+
+
 def preprocess_spatial(
     image: sitk.Image,
     preprocessing: Preprocessing,
@@ -542,9 +629,13 @@ def preprocess_spatial(
     imported_transforms=None,
     transform_mask: bool = True,
     spatial: bool = True,
+    original_size: tuple[int, int] | None = None,
 ) -> tuple[sitk.Image, sitk.Image | None, list[dict], tuple]:
     """
     Spatial preprocessing of the reg_image.
+
+    If `original_size` is given, the image (and mask) were already downsampled by the caller and `pixel_size` is the
+    downsampled pixel size, so downsampling is skipped.
 
     Returns
     -------
@@ -560,20 +651,12 @@ def preprocess_spatial(
         If True, mask will be transformed using the same transformation parameters as the image.
     """
     transforms: list[dict] = []
-    original_size = image.GetSize()  # type: ignore[no-untyped-call]
+    already_downsampled = original_size is not None
+    original_size = original_size or image.GetSize()  # type: ignore[no-untyped-call]
 
     with MeasureTimer() as timer:
-        if preprocessing.downsample > 1 and spatial:
-            image.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
-            image = sitk.Shrink(  # type: ignore[no-untyped-call]
-                image,
-                (preprocessing.downsample, preprocessing.downsample),
-            )
-
-            if mask is not None:
-                mask.SetSpacing((pixel_size, pixel_size))
-                mask = sitk.Shrink(mask, (preprocessing.downsample, preprocessing.downsample))
-            pixel_size = image.GetSpacing()[0]
+        if preprocessing.downsample > 1 and spatial and not already_downsampled:
+            image, mask, pixel_size = downsample_image(image, mask, pixel_size, preprocessing.downsample)
             logger.trace(
                 f"Downsampled image (factor {preprocessing.downsample}) in {timer(since_last=True)} ({image.GetSize()})"
             )
@@ -750,6 +833,12 @@ def preprocess(
     # Always convert to uint8
     preprocessing.as_uint8 = True
 
+    # background removal is expensive at full resolution, so downsample first when it is requested
+    original_size = None
+    if spatial and preprocessing.downsample > 1 and _has_background_subtract(preprocessing):
+        image = reduce_to_single_plane(image, preprocessing)
+        original_size = image.GetSize()  # type: ignore[no-untyped-call]
+        image, mask, pixel_size = downsample_image(image, mask, pixel_size, preprocessing.downsample)
     # intensity-based pre-processing (includes conversion to uint8 and reduction to a single channel)
     image = preprocess_intensity(image, preprocessing, pixel_size, is_rgb)
     # spatial pre-processing
@@ -761,6 +850,7 @@ def preprocess(
         transforms,
         transform_mask=transform_mask,
         spatial=spatial,
+        original_size=original_size,
     )
     # ensure that intensity-based pre-processing resulted in a single-channel image
     if image.GetDepth() >= 1:  # type: ignore[no-untyped-call]
