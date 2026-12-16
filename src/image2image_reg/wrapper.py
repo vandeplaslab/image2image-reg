@@ -304,6 +304,9 @@ class ImageWrapper:
         if preprocessing is None and modality.preprocessing is None:
             return hash_parameters(n_in_hash=6)
         params = (preprocessing or modality.preprocessing).dict()
+        # optional fields added later are left out when unset so that existing caches keep their hash
+        if params.get("clip_percentile") is None:
+            params.pop("clip_percentile", None)
         if params.get("background_subtract") not in (None, "none"):
             params["background_subtract_version"] = BACKGROUND_SUBTRACT_VERSION
         return hash_parameters(n_in_hash=6, **params)

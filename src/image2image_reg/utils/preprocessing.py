@@ -89,6 +89,35 @@ def _get_channel_indices(
     return channel_indices
 
 
+# above this many pixels, the clip percentile is estimated from a regular subsample
+_PERCENTILE_SAMPLE_PIXELS = 4_000_000
+
+
+def scale_to_uint8_range(array: np.ndarray, clip_percentile: float | None = None) -> np.ndarray:
+    """Scale an image to the 0-255 range.
+
+    Parameters
+    ----------
+    array : np.ndarray
+        2D image.
+    clip_percentile : float, optional
+        Upper percentile used as the maximum, so brighter pixels saturate at 255 and the result is uint8. When None
+        (or 100), plain min-max scaling is used and the input dtype is kept.
+    """
+    array = np.asarray(array)
+    if clip_percentile is None or clip_percentile >= 100:
+        return cv2.normalize(array, None, alpha=0, beta=255, norm_type=cv2.NORM_MINMAX)
+    step = max(1, int(np.ceil(np.sqrt(array.size / _PERCENTILE_SAMPLE_PIXELS))))
+    lower = float(array.min())
+    upper = float(np.percentile(array[::step, ::step], clip_percentile))
+    if upper <= lower:
+        upper = float(array.max())
+    if upper <= lower:
+        return np.zeros(array.shape, dtype=np.uint8)
+    scaled = (np.clip(array, lower, upper).astype(np.float32) - lower) * (255.0 / (upper - lower))
+    return np.rint(scaled).astype(np.uint8)
+
+
 def preprocess_dask_array(
     array: da.core.Array,
     channel_names: list[str],
@@ -103,7 +132,7 @@ def preprocess_dask_array(
         if array.ndim == 2:
             array = np.asarray(array)
             if preprocessing and preprocessing.as_uint8:
-                array = cv2.normalize(np.asarray(array), None, alpha=0, beta=255, norm_type=cv2.NORM_MINMAX)
+                array = scale_to_uint8_range(array, preprocessing.clip_percentile)
             array = sitk.GetImageFromArray(array)  # type: ignore[assignment]
             logger.trace(f"Converted 2D array to SimpleITK image in {timer()} ({array.GetSize()})")
         # handle RGB image
@@ -127,10 +156,7 @@ def preprocess_dask_array(
             # to save memory, convert to uint8
             if preprocessing and preprocessing.as_uint8:
                 array = np.asarray(
-                    [
-                        cv2.normalize(np.asarray(channel), None, alpha=0, beta=255, norm_type=cv2.NORM_MINMAX)
-                        for channel in array
-                    ],
+                    [scale_to_uint8_range(channel, preprocessing.clip_percentile) for channel in array],
                 )
             array = sitk.GetImageFromArray(np.squeeze(np.asarray(array)))  # type: ignore[assignment]
             logger.trace(f"Pre-processed dask array in {timer()} ({array.GetSize()})")

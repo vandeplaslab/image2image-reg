@@ -702,6 +702,22 @@ def _preprocess(path: PathLike, n_parallel: int, overwrite: bool = False) -> Pat
 @write_
 @zoom_
 @click.option(
+    "--initialize_with_mask/--no_initialize_with_mask",
+    help="Keep elastix's automatic initialization when the target image has a mask. The centre of the target mask is"
+    " then mapped onto the centre of the moving image (or of its mask). By default, a target mask starts the first"
+    " registration from the identity.",
+    is_flag=True,
+    default=False,
+    show_default=True,
+)
+@click.option(
+    "--minimum_pyramid_size",
+    help="Drop coarse pyramid levels whose smallest side would be below this many pixels. Off by default.",
+    type=click.IntRange(min=1),
+    default=None,
+    show_default=True,
+)
+@click.option(
     "--histogram_match/--no_histogram_match",
     help="Match image histograms before co-registering - this might improve co-registration.",
     is_flag=True,
@@ -723,6 +739,8 @@ def register_cmd(
     project_dir: ty.Sequence[str],
     max_registration_pixels: int,
     histogram_match: bool,
+    minimum_pyramid_size: int | None,
+    initialize_with_mask: bool,
     zoom: bool,
     write: bool,
     fmt: WriterMode,
@@ -746,6 +764,8 @@ def register_cmd(
         project_dir,
         histogram_match=histogram_match,
         max_registration_pixels=max_registration_pixels,
+        minimum_pyramid_size=minimum_pyramid_size,
+        initialize_with_mask=initialize_with_mask,
         zoom=zoom,
         write_images=write,
         fmt=fmt,
@@ -786,12 +806,16 @@ def register_runner(
     viewer: bool = False,
     overwrite: bool = False,
     native_resolution: bool = False,
+    minimum_pyramid_size: int | None = None,
+    initialize_with_mask: bool = False,
     zoom: bool = False,
 ) -> None:
     """Register images."""
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
         Parameter("Max registration pixels", "--max_registration_pixels", max_registration_pixels),
+        Parameter("Minimum pyramid size", "--minimum_pyramid_size", minimum_pyramid_size),
+        Parameter("Initialize with mask", "--initialize_with_mask/--no_initialize_with_mask", initialize_with_mask),
         Parameter("Zoomed preview", "--zoom/--no_zoom", zoom),
         Parameter("Write images", "--write/--no_write", write_images),
         Parameter("Output format", "-f/--fmt", fmt),
@@ -816,6 +840,8 @@ def register_runner(
         _register,
         histogram_match=histogram_match,
         max_registration_pixels=max_registration_pixels,
+        minimum_pyramid_size=minimum_pyramid_size,
+        initialize_with_mask=initialize_with_mask,
         zoom=zoom,
         write_images=write_images,
         fmt=fmt,
@@ -859,13 +885,20 @@ def _register(
     viewer: bool = False,
     overwrite: bool = False,
     native_resolution: bool = False,
+    minimum_pyramid_size: int | None = None,
+    initialize_with_mask: bool = False,
     zoom: bool = False,
 ) -> PathLike:
     from image2image_reg.workflows.elastix import ElastixReg
 
     obj = ElastixReg.from_path(path)
     obj.set_logger()
-    obj.register(histogram_match=histogram_match, max_registration_pixels=max_registration_pixels)
+    obj.register(
+        histogram_match=histogram_match,
+        max_registration_pixels=max_registration_pixels,
+        minimum_pyramid_size=minimum_pyramid_size,
+        initialize_with_mask=initialize_with_mask,
+    )
     obj.preview(zoom=zoom)
     if write_images:
         obj.write(

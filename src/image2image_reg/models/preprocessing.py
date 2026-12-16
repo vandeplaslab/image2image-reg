@@ -60,6 +60,10 @@ class Preprocessing(BaseModel):
         If channel_indices is supplied, this will be ignored. It's ignored if image is RGB.
     as_uint8: bool
         Whether to byte scale registration image data for memory saving
+    clip_percentile: float, optional
+        Upper intensity percentile used as the maximum when scaling to uint8, e.g. 99.5. Brighter pixels (debris,
+        saturated spots) are clipped so they don't compress the tissue into a few grey levels. When None, the image
+        minimum and maximum are used. Only applies to non-RGB images when `as_uint8` is True.
     invert_intensity: bool
         invert the intensity of an image
     affine: np.ndarray
@@ -97,6 +101,7 @@ class Preprocessing(BaseModel):
     channel_indices: list[int] | None = None
     channel_names: list[str] | None = None
     as_uint8: bool = True
+    clip_percentile: float | None = None
     background_subtract: BackgroundSubtractType = BackgroundSubtractType.NONE
     custom_processing: dict[str, ty.Callable] | None = None
 
@@ -132,6 +137,13 @@ class Preprocessing(BaseModel):
                 return IMAGE_TYPE_ALIASES[v]
             v = v.upper()
         return ImageType(v)
+
+    @field_validator("clip_percentile")
+    @classmethod
+    def _validate_clip_percentile(cls, v: float | None) -> float | None:
+        if v is not None and not 0 < v <= 100:
+            raise ValueError("clip_percentile must be in the range (0, 100]")
+        return v
 
     @field_validator("flip", mode="before")
     @classmethod
@@ -272,6 +284,9 @@ class Preprocessing(BaseModel):
         if self.contrast_enhance:
             text += "enhance; "
             tooltip += "Contrast enhancement\n"
+        if self.clip_percentile is not None:
+            text += f"clip-p{self.clip_percentile:g}; "
+            tooltip += f"Clip intensity at percentile {self.clip_percentile:g}\n"
         if self.background_subtract != BackgroundSubtractType.NONE:
             text += f"bg_subtract-{self.background_subtract.value}; "
             tooltip += f"Background subtraction: {self.background_subtract.value}\n"
@@ -345,6 +360,7 @@ class Preprocessing(BaseModel):
                 data["max_int_proj"] = data.pop("max_intensity_projection")
             for key in [
                 "background_subtract",
+                "clip_percentile",
                 "use_crop",
                 "crop_polygon",
                 "translate_x",
