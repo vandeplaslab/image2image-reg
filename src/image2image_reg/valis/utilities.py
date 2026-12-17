@@ -1,182 +1,129 @@
-"""Utility functions for image processing and visualization."""
+"""Map the image2image-reg VALIS configuration onto `image2image_valis`.
+
+Nothing in this module imports `image2image_valis` at import time, so image2image-reg can be imported without it.
+"""
 
 from __future__ import annotations
 
-import re
+import math
 import typing as ty
 from pathlib import Path
 
 import numpy as np
+from koyo.timer import MeasureTimer
 from koyo.typing import PathLike
 from loguru import logger
-from natsort import natsorted
 
 if ty.TYPE_CHECKING:
-    from valis.registration import Valis
+    from image2image_valis.project import Project, Settings
+
+    from image2image_reg.models import Preprocessing
+
+# name of the processor registered in `image2image_valis` that runs the image2image-reg intensity pre-processing
+I2REG_PROCESSOR = "i2reg"
+# sub-directory of the image2image-reg project that holds the `image2image_valis` project
+PROJECT_SUBDIR = "data"
+# `Preprocessing` fields used by the `i2reg` processor; spatial and mask options do not apply to VALIS
+I2REG_FIELDS = (
+    "image_type",
+    "max_intensity_projection",
+    "equalize_histogram",
+    "contrast_enhance",
+    "invert_intensity",
+    "channel_indices",
+    "clip_percentile",
+    "background_subtract",
+)
+
+# upstream VALIS feature detector class -> (image2image_valis extractor, extractor parameters)
+_DETECTORS: dict[str, tuple[str, dict[str, ty.Any]]] = {
+    "VggFD": ("brisk_vgg", {}),
+    "SensitiveVggFD": ("brisk_vgg", {"detector_params_override": {"thresh": 5}}),
+    "VerySensitiveVggFD": ("brisk_vgg", {"detector_params_override": {"thresh": 2}}),
+    "OrbVggFD": ("orb_vgg", {}),
+    "BoostFD": ("boost", {}),
+    "LatchFD": ("latch", {}),
+    "DaisyFD": ("daisy", {}),
+    "KazeFD": ("kaze", {}),
+    "AkazeFD": ("akaze", {}),
+    "BriskFD": ("brisk", {}),
+    "OrbFD": ("orb", {}),
+    "DiskFD": ("disk", {}),
+    "DeDoDeFD": ("dedode", {}),
+}
+# detectors without an equivalent in `image2image_valis`; they fall back to BRISK + VGG
+_UNSUPPORTED_DETECTORS = ("CensureVggFD", "SuperPointFD")
+
+# upstream pre-processing method (lower case) -> (image2image_valis processor, parameters)
+_PROCESSORS: dict[str, tuple[str, dict[str, ty.Any]]] = {
+    "od": ("od", {}),
+    "channelgetter": ("channel", {"channel": "dapi"}),
+    "colorfulstandardizer": ("colorful_standardizer", {"c": 0.2, "h": 0.0}),
+    "cs": ("colorful_standardizer", {"c": 0.2, "h": 0.0}),
+    "luminosity": ("luminosity", {}),
+    "lum": ("luminosity", {}),
+    "bgcolordistance": ("bg_color_distance", {}),
+    "stainflattener": ("stain_flattener", {}),
+    "gray": ("gray", {}),
+    "hedeconvolution": ("he_deconvolution", {}),
+    "maxintensityprojection": ("max_intensity_projection", {}),
+    "mip": ("max_intensity_projection", {}),
+}
+# pre-processing methods without an equivalent in `image2image_valis` -> closest processor
+_REMAPPED_PROCESSORS: dict[str, tuple[str, dict[str, ty.Any]]] = {
+    "hepreprocessing": ("luminosity", {}),
+    "he": ("luminosity", {}),
+    "noprocessing": ("max_intensity_projection", {"adaptive_eq": False}),
+}
 
 
-def get_slide_path(registrar: Valis, name: str) -> Path:
-    """Find slide path by it's name."""
-    slide = registrar.get_slide(name)
-    return Path(slide.src_f)
+def require_image2image_valis() -> None:
+    """Import `image2image_valis` and register the image2image-reg pre-processor in it.
 
-
-def get_image_files(img_dir: PathLike, ordered: bool = False) -> list[Path]:
-    """Get images filenames in img_dir.
-
-    If imgs_ordered is True, then this ensures the returned list is sorted
-    properly. Otherwise, the list is sorted lexicographically.
-
-    Parameters
-    ----------
-    img_dir : str
-        Path to directory containing the images.
-
-    ordered: bool, optional
-        Whether the order of images already known. If True, the file
-        names should start with ascending numbers, with the first image file
-        having the smallest number, and the last image file having the largest
-        number. If False (the default), the order of images will be determined
-        by ordering a distance matrix.
-
-    Returns
-    -------
-        If `ordered` is True, then this ensures the returned list is sorted
-        properly. Otherwise, the list is sorted lexicographically.
-
+    Raises
+    ------
+    ImportError
+        If `image2image_valis` is not installed.
     """
-    from image2image_io.readers import SUPPORTED_IMAGE_FORMATS
-
-    img_dir = Path(img_dir)
-    img_list = []
-    for fmt in SUPPORTED_IMAGE_FORMATS:
-        img_list.extend(list(img_dir.glob(f"*.{fmt}")))
-
-    # remove duplicate entries
-    img_list = list(set(img_list))
-
-    if ordered:
-        img_list = natsorted(img_list)
-    else:
-        img_list.sort()
-    return img_list
-
-
-def order_distance_matrix(distance: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Cluster distance matrix and sort.
-
-    Leaf sorting is accomplished using optimal leaf ordering (Bar-Joseph 2001)
-
-    Parmaters
-    ---------
-    distance: ndarray
-        (N, N) Symmetric distance matrix for N samples
-
-    Returns
-    -------
-    sorted_d :ndarray
-        (N, N) array Distance matrix sorted using optimal leaf ordering
-
-    ordered_leaves : ndarray
-        (1, N) array containing the leaves of dendrogram found during
-        hierarchical clustering
-
-    optimal_z : ndarray
-        ordered linkage matrix
-
-    """
-    from fastcluster import linkage
-    from scipy.cluster.hierarchy import leaves_list, optimal_leaf_ordering
-    from scipy.spatial.distance import squareform
-
-    d = distance.copy()
-    sq_d = squareform(d)
-    z = linkage(sq_d, "single", preserve_input=True)
-
-    optimal_z = optimal_leaf_ordering(z, sq_d)
-    ordered_leaves = leaves_list(optimal_z)
-
-    sorted_d = d[ordered_leaves, :]
-    sorted_d = sorted_d[:, ordered_leaves]
-
-    return sorted_d, ordered_leaves, optimal_z
-
-
-def get_max_image_dimensions(img_list: list[np.ndarray]) -> tuple[int, int]:
-    """Find the maximum width and height of all images.
-
-    Parameters
-    ----------
-    img_list : list
-        List of images
-
-    Returns
-    -------
-    max_wh : tuple
-        Maximum width and height of all images
-
-    """
-    shapes = [img.shape[0:2] for img in img_list]
-    all_w, all_h = list(zip(*shapes, strict=False))
-    return (max(all_w), max(all_h))
-
-
-def get_micro_registration_dimension(registrar: Valis, fraction: float = 0.125, max_size: int = 3000) -> int:
-    """Get the size of the micro registration image."""
     try:
-        img_dims = np.array([slide_obj.slide_dimensions_wh[0] for slide_obj in registrar.slide_dict.values()])
-        min_max_size = np.min([np.max(d) for d in img_dims])
-        micro_reg_size = np.floor(min_max_size * fraction).astype(int)
-    except Exception:  # type: ignore
-        micro_reg_size = max_size
-        logger.error("Failed to calculate micro registration size.")
-    return micro_reg_size
+        from image2image_valis.preprocessing import available_processors, register
+    except ImportError as exc:
+        raise ImportError(
+            "The VALIS workflow needs the 'image2image-valis' package. Install it to use VALIS registration."
+        ) from exc
+    if I2REG_PROCESSOR not in available_processors():
+        register(I2REG_PROCESSOR)(i2reg_processor)
 
 
-def get_image_name(filename: PathLike) -> str:
-    """To get an object's name, remove image type extension from filename."""
-    filename = str(filename)
-    if re.search(r"\.", filename) is None:
-        # Extension already removed
-        return filename
+def i2reg_processor(image: np.ndarray, is_rgb: bool = False, **preprocessing: ty.Any) -> np.ndarray:
+    """Run the image2image-reg intensity pre-processing on a channels-last image.
 
-    filename = Path(filename).name
-    back_slice_idx = 2 if filename.endswith((".ome.tiff", ".ome.tif")) else 1
-    return "".join([".".join(filename.split(".")[:-back_slice_idx])])
+    Parameters
+    ----------
+    image : np.ndarray
+        Image as given by `image2image_valis`: (H, W), (H, W, 3) for RGB or (H, W, C).
+    is_rgb : bool
+        Whether the image is RGB.
+    **preprocessing
+        Fields of `image2image_reg.models.Preprocessing`.
 
+    Returns
+    -------
+    np.ndarray
+        uint8 image of shape (H, W).
+    """
+    from image2image_reg.models import Preprocessing
+    from image2image_reg.utils.preprocessing import preprocess_preview
 
-def get_preprocessor(preprocessor: str | type) -> type:
-    """Get pre-processor."""
-    import valis.preprocessing as pre_valis
-
-    import image2image_reg.valis.preprocessing as pre_wsireg
-
-    if isinstance(preprocessor, str):
-        if hasattr(pre_wsireg, preprocessor):
-            preprocessor = getattr(pre_wsireg, preprocessor)
-        elif hasattr(pre_valis, preprocessor):
-            preprocessor = getattr(pre_valis, preprocessor)
-        else:
-            raise ValueError(f"Preprocessor {preprocessor} not found.")
-    return preprocessor
-
-
-def get_preprocessing_for_path(path: PathLike) -> list[str, dict]:
-    """Get preprocessing kws for specified image."""
-    from image2image_io.config import CONFIG
-    from image2image_io.readers import get_simple_reader
-
-    with CONFIG.temporary_overwrite(only_last_pyramid=True, init_pyramid=False):
-        reader = get_simple_reader(path)
-        if reader.is_rgb:
-            kws = ["ColorfulStandardizer", {"c": 0.2, "h": 0}]
-        else:
-            kws = ["MaxIntensityProjection", {"channel_names": reader.channel_names}]
-    return kws
+    if image.ndim == 3 and not is_rgb:
+        image = np.moveaxis(image, 2, 0)  # image2image-reg expects multichannel images as (C, H, W)
+    pre = Preprocessing(**preprocessing)
+    out = preprocess_preview(image, is_rgb, 1.0, preprocessing=pre, spatial=False, resize=False)[0]
+    return np.asarray(out, dtype=np.uint8)
 
 
 def get_feature_detector_str(feature_detector: str) -> str:
-    """Get feature detector."""
+    """Return the canonical (upstream VALIS) class name of a feature detector name or alias."""
     available = {
         "vgg": "VggFD",
         "orb_vgg": "OrbVggFD",
@@ -208,104 +155,264 @@ def get_feature_detector_str(feature_detector: str) -> str:
     raise ValueError(f"Feature detector {feature_detector} not found. Please one of use: {all_available}")
 
 
-def get_feature_detector(feature_detector: str) -> type:
-    """Get feature detector object."""
-    import valis.feature_detectors as fd_valis
+def get_extractor(feature_detector: str) -> tuple[str, dict[str, ty.Any]]:
+    """Return the `image2image_valis` feature extractor and its parameters for a feature detector name.
 
-    import image2image_reg.valis.detect as fd_wsireg
+    Detectors without an equivalent (`skcensure`, `super_point`) are replaced by BRISK + VGG with a warning.
+    """
+    name = get_feature_detector_str(feature_detector)
+    if name in _UNSUPPORTED_DETECTORS:
+        logger.warning(
+            f"Feature detector '{feature_detector}' is not available in image2image-valis; using BRISK + VGG."
+        )
+        return "brisk_vgg", {}
+    extractor, params = _DETECTORS[name]
+    return extractor, dict(params)
 
-    feature_detector = get_feature_detector_str(feature_detector)
-    if isinstance(feature_detector, str):
-        if hasattr(fd_wsireg, feature_detector):
-            feature_detector = getattr(fd_wsireg, feature_detector)
-        elif hasattr(fd_valis, feature_detector):
-            feature_detector = getattr(fd_valis, feature_detector)
+
+def get_matcher(feature_matcher: str) -> str | None:
+    """Return the `image2image_valis` matcher for a feature matcher name (None means descriptor matching).
+
+    image2image-valis always filters descriptor matches with USAC MAGSAC (a RANSAC variant), so `RANSAC` and `GMS` both
+    use it; `super_glue` is replaced by LightGlue with DISK features and `super_point` by descriptor matching.
+    """
+    key = feature_matcher.lower()
+    if key == "ransac":
+        logger.info("Feature matches are filtered with USAC MAGSAC, the RANSAC variant used by image2image-valis.")
+        return None
+    if key == "gms":
+        logger.warning("GMS match filtering is not available in image2image-valis; using USAC MAGSAC instead.")
+        return None
+    if key == "super_glue":
+        logger.warning("SuperGlue is not available in image2image-valis; using LightGlue with DISK features instead.")
+        return "lightglue_disk"
+    if key == "super_point":
+        logger.warning("SuperPoint matching is not available in image2image-valis; using descriptor matching instead.")
+        return None
+    raise ValueError(f"Feature matcher {feature_matcher} not found. Please one of use: ['ransac', 'gms']")
+
+
+def get_processor(
+    preprocessing: Preprocessing | None,
+    is_rgb: bool,
+    channel_names: ty.Sequence[str] = (),
+) -> tuple[str, dict[str, ty.Any]] | None:
+    """Return the `image2image_valis` processor and its parameters for a modality.
+
+    Parameters
+    ----------
+    preprocessing : Preprocessing | None
+        Pre-processing of the modality; its `method` selects the processor.
+    is_rgb : bool
+        Whether the image is RGB.
+    channel_names : Sequence[str]
+        Channel names of the image, used to resolve `preprocessing.channel_names` to indices.
+
+    Returns
+    -------
+    tuple[str, dict] | None
+        Processor name and parameters, or None to use the `image2image_valis` default for brightfield/fluorescence.
+    """
+    method = preprocessing.method if preprocessing is not None else None
+    if method is None or method.lower() == "auto":
+        if method is not None:
+            logger.info("Pre-processing method 'auto' uses the image2image-valis default for brightfield/fluorescence.")
+        return None
+    key = method.lower()
+    if key in ("i2regpreprocessor", "i2r"):
+        params = preprocessing.model_dump(mode="json", include=set(I2REG_FIELDS))
+        if params["channel_indices"] is None and preprocessing.channel_names:
+            from image2image_reg.utils.preprocessing import get_channel_indices_from_names
+
+            params["channel_indices"] = get_channel_indices_from_names(
+                list(channel_names), list(preprocessing.channel_names)
+            )
+        return I2REG_PROCESSOR, {"is_rgb": is_rgb, **params}
+    if key in _REMAPPED_PROCESSORS:
+        name, params = _REMAPPED_PROCESSORS[key]
+        logger.warning(f"Pre-processing method '{method}' is not available in image2image-valis; using '{name}'.")
+        return name, dict(params)
+    if key not in _PROCESSORS:
+        options = sorted({*_PROCESSORS, *_REMAPPED_PROCESSORS, "i2regpreprocessor", "auto"})
+        raise ValueError(f"Pre-processing method '{method}' not found. Please use one of: {options}")
+    name, params = _PROCESSORS[key]
+    if name == "max_intensity_projection":
+        indices = preprocessing.channel_indices
+        if indices is None and preprocessing.channel_names:
+            from image2image_reg.utils.preprocessing import get_channel_indices_from_names
+
+            indices = get_channel_indices_from_names(list(channel_names), list(preprocessing.channel_names))
+        # the GUI lists every channel, which is the plain projection; a real selection needs the i2reg processor
+        if indices and set(indices) != set(range(len(channel_names))):
+            from image2image_reg.models import Preprocessing
+
+            selection = Preprocessing(
+                max_intensity_projection=True,
+                equalize_histogram=False,
+                contrast_enhance=False,
+                invert_intensity=False,
+                channel_indices=sorted(set(indices)),
+            )
+            return I2REG_PROCESSOR, {"is_rgb": is_rgb, **selection.model_dump(mode="json", include=set(I2REG_FIELDS))}
+    return name, dict(params)
+
+
+def get_crop(crop: bool | str | None) -> str | None:
+    """Return the `image2image_valis` crop mode for an image2image-reg crop value.
+
+    True uses the project setting (None), False is the whole canvas ('all'); strings are passed on.
+    """
+    if crop is True or crop is None:
+        return None
+    if crop is False:
+        return "all"
+    return crop
+
+
+def build_settings(
+    feature_detector: str = "sensitive_vgg",
+    feature_matcher: str = "RANSAC",
+    reference: str | None = None,
+    check_for_reflections: bool = False,
+    non_rigid: bool = False,
+    slide_processors: dict[str, tuple[str, dict[str, ty.Any]]] | None = None,
+    crop: bool | str | None = None,
+) -> Settings:
+    """Create `image2image_valis` registration settings from the image2image-reg configuration.
+
+    Parameters
+    ----------
+    feature_detector : str
+        Feature detector name or alias (see `get_feature_detector_str`).
+    feature_matcher : str
+        Feature matcher name (`RANSAC`, `GMS`, `super_point` or `super_glue`).
+    reference : str | None
+        Slide name of the reference image. When set, every image is aligned directly to it.
+    check_for_reflections : bool
+        Check whether images are mirrored.
+    non_rigid : bool
+        Run non-rigid (DeepFlow) registration after the rigid one.
+    slide_processors : dict[str, tuple[str, dict]] | None
+        Processor name and parameters by slide name, as returned by `get_processor`.
+    crop : bool | str | None
+        Crop of the registered images. None crops to the reference when one is set and keeps the whole canvas
+        otherwise.
+
+    Returns
+    -------
+    Settings
+        Settings for `image2image_valis.pipeline.register`.
+    """
+    require_image2image_valis()
+    from image2image_valis.project import ProcessorSpec, Settings
+
+    extractor, extractor_params = get_extractor(feature_detector)
+    if crop is None:
+        crop = "reference" if reference else "all"
+    return Settings(
+        extractor=extractor,
+        extractor_params=extractor_params,
+        matcher=get_matcher(feature_matcher),
+        ordered=True,
+        reference=reference,
+        align_to_reference=reference is not None,
+        check_reflections=bool(check_for_reflections),  # `simple-valis init` stores None when -R is not given
+        non_rigid="deepflow" if non_rigid else None,
+        slide_processors={
+            name: ProcessorSpec(name=processor, params=params)
+            for name, (processor, params) in (slide_processors or {}).items()
+        },
+        crop=get_crop(crop) or "overlap",
+    )
+
+
+def get_slide_name(path: PathLike) -> str:
+    """Return the `image2image_valis` slide name of an image (file name without its image suffix)."""
+    require_image2image_valis()
+    from image2image_valis.pipeline import slide_name
+
+    return slide_name(Path(path).name)
+
+
+def get_image_name(filename: PathLike) -> str:
+    """To get an object's name, remove image type extension from filename."""
+    filename = str(filename)
+    if "." not in filename:
+        # Extension already removed
+        return filename
+
+    filename = Path(filename).name
+    back_slice_idx = 2 if filename.endswith((".ome.tiff", ".ome.tif")) else 1
+    return ".".join(filename.split(".")[:-back_slice_idx])
+
+
+def get_preprocessing_for_path(path: PathLike) -> list:
+    """Get the default pre-processing method and its parameters for an image."""
+    from image2image_io.config import CONFIG
+    from image2image_io.readers import get_simple_reader
+
+    with CONFIG.temporary_overwrite(only_last_pyramid=True, init_pyramid=False):
+        reader = get_simple_reader(path)
+        if reader.is_rgb:
+            kws = ["ColorfulStandardizer", {"c": 0.2, "h": 0}]
         else:
-            raise ValueError(f"Feature detector {feature_detector} not found.")
-    return feature_detector
+            kws = ["MaxIntensityProjection", {"channel_names": reader.channel_names}]
+    return kws
 
 
-def get_feature_matcher_str(feature_matcher: str) -> str:
-    """Standardize feature matcher."""
-    feature_matcher = feature_matcher.lower()
-    available = {
-        "ransac": ("Matcher", "RANSAC"),
-        "gms": ("Matcher", "GMS"),
-        "super_point": ("SuperPointMatcher", None),
-        "super_glue": ("SuperGlueMatcher", None),
-    }
-    if feature_matcher not in available:
-        raise ValueError(f"Feature matcher {feature_matcher} not found. Please one of use: {list(available.keys())}")
-    return available.get(feature_matcher, feature_matcher)
+def get_micro_registration_dimension(project: Project, fraction: float = 0.125) -> int:
+    """Return the canvas size for micro-registration: `fraction` of the smallest full-resolution image."""
+    min_max_size = min(max(slide.level0_shape_rc) for slide in project.slides)
+    return max(1, math.floor(min_max_size * fraction))
 
 
-def get_feature_matcher(feature_matcher: str) -> type:
-    """Get feature detector object."""
-    import valis.feature_matcher as fm_valis
+def run_micro_registration(project: Project, fraction: float = 0.125, non_rigid: bool = True) -> bool:
+    """Refine the non-rigid registration of `project` at a higher resolution.
 
-    (feature_matcher, method) = get_feature_matcher_str(feature_matcher)
-    if isinstance(feature_matcher, str):
-        if hasattr(fm_valis, feature_matcher):
-            feature_matcher = getattr(fm_valis, feature_matcher)
-        else:
-            raise ValueError(f"Feature detector {feature_matcher} not found.")
-    return feature_matcher(match_filter_method=method) if method else feature_matcher()
+    Returns True when the refinement ran. It is skipped (with a warning) when non-rigid registration is disabled,
+    when the requested size is not larger than the existing non-rigid registration, or when it fails.
+    """
+    from image2image_valis.pipeline import micro_register
 
-
-def get_valis_registrar(project_name: str, output_dir: PathLike, init_jvm: bool = False) -> ty.Any:
-    """Get Valis registrar if it's available."""
-    # initialize java
-    if init_jvm:
-        from valis import registration
-
-        registration.init_jvm()
-
-    registrar = None
-    output_dir = Path(output_dir)
-    registrar_path = output_dir / project_name / "data" / f"{project_name}_registrar.pickle"
-    if registrar_path.exists():
-        import pickle
-
-        with open(registrar_path, "rb") as f:
-            registrar = pickle.load(f)
-    return registrar
-
-
-def get_valis_registrar_alt(project_dir: PathLike, name: str, init_jvm: bool = False) -> ty.Any:
-    """Get Valis registrar if it's available."""
-    # initialize java
-    if init_jvm:
-        from valis import registration
-
-        registration.init_jvm()
-
-    registrar = None
-    registrar_path = get_registrar_path(project_dir, name)
-    if registrar_path.exists():
-        import pickle
-
-        with open(registrar_path, "rb") as f:
-            registrar = pickle.load(f)
-    return registrar
+    if not non_rigid:
+        logger.warning("Micro-registration skipped: it refines the non-rigid registration, which is disabled.")
+        return False
+    size = get_micro_registration_dimension(project, fraction)
+    fields = [project.field(name) for name in project.names]
+    current = max((max(field.shape_rc) for field in fields if field is not None), default=0)
+    if size <= current:
+        logger.warning(
+            f"Micro-registration skipped: {size} px (fraction {fraction}) is not larger than the {current} px of the"
+            " non-rigid registration."
+        )
+        return False
+    logger.info(f"Micro-registering using {size} pixels.")
+    try:
+        with MeasureTimer() as timer:
+            micro_register(project, max_dim=size)
+    except Exception as exc:
+        logger.exception(f"Error during micro registration: {exc}")
+        return False
+    logger.info(f"Registered high-res images in {timer()}")
+    return True
 
 
-def get_registrar_path(project_dir: PathLike, name: str) -> Path:
-    """Get registrar path."""
-    project_dir = Path(project_dir) / "data"
-    path = project_dir / f"{name}_registrar.pickle"
-    if not path.exists():
-        paths = list(project_dir.glob("*.pickle"))
-        if len(paths) == 1:
-            path = paths[0]
-    return path
+def get_project_dir(project_dir: PathLike) -> Path:
+    """Return the directory of the `image2image_valis` project inside an image2image-reg project."""
+    return Path(project_dir) / PROJECT_SUBDIR
 
 
-def update_registrar_paths(registrar: ty.Any, project_dir: PathLike) -> None:
-    """Update registrar paths."""
-    project_dir = Path(project_dir)
-    data_dir = Path(registrar.data_dir)
-    if data_dir != project_dir / "data":
-        registrar.data_dir = str(project_dir / "data")
-        registrar.set_dst_paths()
-        for slide_obj in registrar.slide_dict.values():
-            slide_obj.update_results_img_paths()
+def load_project(project_dir: PathLike) -> Project | None:
+    """Load the `image2image_valis` project of an image2image-reg project, or return None when it is not registered."""
+    directory = get_project_dir(project_dir)
+    if not (directory / "project.json").exists():
+        if list(directory.glob("*.pickle")):
+            logger.warning(
+                f"'{directory}' contains a registration made with the upstream VALIS package, which can no longer be"
+                " read. Please register the project again."
+            )
+        return None
+    require_image2image_valis()
+    from image2image_valis.project import Project
+
+    return Project.load(directory)

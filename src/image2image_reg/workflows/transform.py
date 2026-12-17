@@ -101,7 +101,7 @@ def transform_valis(
     suffix: str = "_transformed",
     as_uint8: bool | None = None,
     tile_size: int = 512,
-    crop: str | bool | ValisCrop = "reference",
+    crop: str | bool | ValisCrop | None = None,  # None: the crop the project was exported with
     pixel_size: float | None = None,
 ):
     """Transform files using Valis."""
@@ -116,6 +116,8 @@ def transform_valis(
 
     # load transformation
     project = ValisReg.from_path(project)
+    if project.registrar is None:
+        raise ValueError(f"Project '{project.name}' is not registered.")
 
     # transform files
     output_dir = Path(output_dir)
@@ -140,6 +142,7 @@ def transform_valis(
                 attached_to_modality.path,
                 [file],
                 output_dir=output_dir,
+                crop=crop,
                 as_uint8=as_uint8,
                 tile_size=tile_size,
             )

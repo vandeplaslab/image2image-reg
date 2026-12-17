@@ -975,16 +975,21 @@ def preprocess_preview_valis(
             resolution *= preprocessing.downsample
         return sitk.GetArrayFromImage(image), resolution  # type: ignore[arg-type]
 
-    from image2image_reg.valis.utilities import get_preprocessor
+    from image2image_reg.valis.utilities import get_processor, require_image2image_valis
 
-    method, kws = preprocessing.to_valis()
-    if method == "OD" and isinstance(image, da.Array):
-        image = image.compute()
-    elif method in ["ChannelGetter", "HEDeconvolution", "HEPreprocessing", "MaxIntensityProjection"]:
-        if isinstance(image, da.Array):
-            image = image.compute()
-        return image
-    preprocessor = get_preprocessor(method)(image, "", 0, 0)
-    if preprocessing.downsample:
-        resolution *= preprocessing.downsample
-    return preprocessor.process_image(**kws), resolution
+    require_image2image_valis()
+    from image2image_valis.preprocessing import process
+    from image2image_valis.project import Settings
+
+    image = np.asarray(image)
+    if image.ndim == 3 and not is_rgb:
+        image = np.moveaxis(image, 0, 2)  # image2image-valis expects channels-last images
+    processor = get_processor(preprocessing, is_rgb)
+    if processor is None:  # same default as the registration
+        spec = Settings().brightfield if is_rgb else Settings().fluorescence
+        processor = spec.name, dict(spec.params)
+    name, params = processor
+    if isinstance(params.get("channel"), str):  # channel names are not known here
+        params["channel"] = 0
+    # `downsample` is not used by the image2image-valis processors (nor by the registration): the image keeps its size
+    return process(image, name, **params), resolution

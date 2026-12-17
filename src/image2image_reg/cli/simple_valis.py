@@ -9,7 +9,7 @@ from koyo.system import is_installed
 from koyo.typing import PathLike
 
 simple_valis = None
-if is_installed("valis"):
+if is_installed("image2image_valis"):
 
     @click.group("simple-valis", cls=GroupedGroup)
     def simple_valis() -> None:

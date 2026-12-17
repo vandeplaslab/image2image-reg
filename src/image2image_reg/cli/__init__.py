@@ -15,6 +15,7 @@ from loguru import logger
 from image2image_reg import __version__
 from image2image_reg.cli._common import set_logger
 from image2image_reg.cli.elastix import elastix
+from image2image_reg.cli.fiducial import fiducial
 from image2image_reg.cli.merge import merge
 from image2image_reg.cli.simple_valis import simple_valis
 from image2image_reg.cli.valis import valis
@@ -120,6 +121,7 @@ def cli(
 
 
 cli.add_command(elastix, help_group="Registration")
+cli.add_command(fiducial, help_group="Registration")
 # Valis is disabled by default (see `is_valis_enabled`); the code is kept so it can be re-enabled.
 if valis and is_valis_enabled():
     cli.add_command(valis, help_group="Registration")

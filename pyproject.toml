@@ -46,7 +46,7 @@ dependencies = [
     "itk==5.4.0",  # pinned together with itk-elastix so registration results are reproducible
     "itk-elastix==0.19.2",  # pinned: elastix behaviour/results change between releases
 #    "itk-elastix",
-    "opencv-python",
+    "opencv-contrib-python-headless",
     "SimpleITK",
     "scikit-image",
     "click-groups",
@@ -73,13 +73,7 @@ dependencies = [
 
 ## https://peps.python.org/pep-0621/#dependencies-optional-dependencies
 [project.optional-dependencies]
-# valis depends on NumPy 1.x and is not compatible with Python 3.13 yet, so we exclude it for now
-#valis = [F
-#    "valis-wsi>=1.2.0; python_version < '3.13'",
-#    "opencv-contrib-python; python_version < '3.13'",
-#    "fastcluster; python_version < '3.13'",
-#    "scikit-learn; python_version < '3.13'",
-#]
+valis = ["image2image-valis"]
 
 [dependency-groups]
 test = [

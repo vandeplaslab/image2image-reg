@@ -65,6 +65,7 @@ Options:
 
 Registration:
   elastix       Elastix whole-slide image registration.
+  fiducial      Register whole-slide images using natural landmarks.
   valis         Valis registration.
   simple-valis  Valis registration.
 
@@ -72,6 +73,48 @@ Utility:
   convert    Convert images to pyramidal OME-TIFF or OME-Zarr.
   merge      Export images.
   transform  Transform command.
+```
+
+## Fiducial registration
+
+Register each moving image directly to a common 2D reference. Use pyramidal TIFF or OME-Zarr for large slides so
+coarse registration reads an existing pyramid level and fine registration reads only selected windows.
+
+```bash
+i2reg fiducial register --reference fixed.ome.tif --output-dir registration \
+  --nonlinear --export slide-a.ome.tif slide-b.ome.tif
+
+i2reg fiducial apply --transform registration/001-slide-a.ome.transform.json \
+  --output registered.ome.tif slide-a.ome.tif
+```
+
+The default combination is SIFT, ratio matching, affine RANSAC and local displacement filtering. Select
+`--detector orb`, `--matcher mutual`, `--model similarity` or `--selection ransac` to change those choices.
+For fluorescence against H&E, use the DAPI channel by name or zero-based index and select hematoxylin
+preprocessing on the H&E image.
+
+```bash
+i2reg fiducial register --reference fluorescence.ome.tif --reference-channel DAPI \
+  --moving-preprocessing hematoxylin -o registration brightfield.ome.tif
+```
+
+The Python API is `register_fiducial` in `image2image_reg.workflows.fiducial`. Pass a path or a
+`FiducialImage` for each input to configure its registration channel, preprocessing or XY pixel spacing.
+The transform maps reference XY pixels to moving XY pixels for resampling. Use `FiducialTransform.load`
+and `map_reference_points` to reuse it from Python. Export writes a full-resolution tiled OME-TIFF on the
+reference grid. Per-image landmark CSVs give matching stages, inliers and errors in moving pixels. The
+batch report records failures and any reason a requested B-spline was declined. The affine remains
+available in every successful transform.
+
+The [public Xenium validation pair](https://www.10xgenomics.com/analysis-guides/he-to-xenium-dapi-image-registration-with-fiji)
+can be evaluated with `benchmarks/fiducial_xenium.py`. Download the full-size `morphology_mip.ome.3.invert.tif`
+and `morphology_he-shlee.png` files from section 1. Run registration and export in separate processes to measure
+wall time and peak resident memory for each stage. The benchmark reports error at ten visually annotated locations
+that are held out of the fit.
+
+```bash
+uv run python benchmarks/fiducial_xenium.py register morphology_mip.ome.3.invert.tif morphology_he-shlee.png benchmark-output
+uv run python benchmarks/fiducial_xenium.py export morphology_mip.ome.3.invert.tif morphology_he-shlee.png benchmark-output
 ```
 
 ## Contributing

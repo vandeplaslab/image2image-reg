@@ -76,8 +76,8 @@ def print_versions() -> None:
 
     logger.info(f"image2image-io version: {get_version('image2image_io')}")
     logger.info(f"image2image-reg version: {get_version('image2image_reg')}")
-    if is_installed("valis-wsi"):
-        logger.info(f"valis version: {get_version('valis-wsi')}")
+    if is_installed("image2image_valis"):
+        logger.info(f"image2image-valis version: {get_version('image2image-valis')}")
 
 
 def update_kwargs_on_channel_names(search_names: list[str], _exclude: bool = False, **kwargs: ty.Any) -> tuple[bool, dict]:

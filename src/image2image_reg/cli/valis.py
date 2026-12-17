@@ -84,7 +84,7 @@ def cli_parse_matcher(ctx: click.Context, param: str, value: str) -> str:
     return {"ransac": "RANSAC", "gms": "GMS"}.get(value, value)
 
 
-if is_installed("valis"):
+if is_installed("image2image_valis"):
 
     @click.group("valis", cls=GroupedGroup)
     def valis() -> None:
@@ -96,6 +96,13 @@ if is_installed("valis"):
         help="Micro-registration fraction.",
         type=click.FloatRange(0, 1, clamp=True),
         default=0.125,
+        show_default=True,
+    )
+    @click.option(
+        "--non_rigid/--no_non_rigid",
+        help="Perform non-rigid registration (required by micro registration).",
+        is_flag=True,
+        default=False,
         show_default=True,
     )
     @click.option(
@@ -157,6 +164,7 @@ if is_installed("valis"):
         detect: str,
         match: str,
         reflect: bool,
+        non_rigid: bool,
         micro: bool,
         fraction: float,
     ) -> None:
@@ -172,6 +180,7 @@ if is_installed("valis"):
             feature_detector=detect,
             feature_matcher=match,
             check_for_reflections=reflect,
+            non_rigid_registration=non_rigid,
             micro_registration=micro,
             micro_registration_fraction=fraction,
         )
@@ -395,13 +404,8 @@ if is_installed("valis"):
         viewer: bool = False,
         overwrite: bool = False,
     ) -> PathLike:
-        import os
-
         from image2image_reg.cli.elastix import open_in_viewer
         from image2image_reg.workflows import ValisReg
-
-        # limit Vips concurrency to avoid memory issues
-        os.environ["VIPS_CONCURRENCY"] = "6"
 
         obj = ValisReg.from_path(path)
         obj.set_logger()
@@ -589,12 +593,7 @@ if is_installed("valis"):
         overwrite: bool = False,
     ) -> None:
         """Register images."""
-        import os
-
         from mpire import WorkerPool
-
-        # limit Vips concurrency to avoid memory issues
-        os.environ["VIPS_CONCURRENCY"] = "6"
 
         if not write_merged:
             remove_merged = False
@@ -682,13 +681,8 @@ if is_installed("valis"):
         viewer: bool = False,
         overwrite: bool = False,
     ) -> PathLike:
-        import os
-
         from image2image_reg.cli.elastix import open_in_viewer
         from image2image_reg.workflows import ValisReg
-
-        # limit Vips concurrency to avoid memory issues
-        os.environ["VIPS_CONCURRENCY"] = "6"
 
         obj = ValisReg.from_path(path)
         obj.set_logger()

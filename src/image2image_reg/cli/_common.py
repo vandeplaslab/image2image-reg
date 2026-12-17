@@ -43,7 +43,7 @@ as_uint8_ = click.option(
     "-u/-U",
     "--as_uint8/--no_as_uint8",
     help="Downcast the image data format to uint8 which will substantially reduce the size of the files (unless it's"
-    " already in uint8...).",
+    " already in uint8...). Not applied by the Valis workflow, which keeps the data type.",
     is_flag=True,
     default=None,
     show_default=True,

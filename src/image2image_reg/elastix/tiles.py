@@ -20,6 +20,7 @@ def resample_region(
     spacing: tuple[float, float],
     region: tuple[int, int, int, int],
     max_source_bytes: int = 64 * 1024 * 1024,
+    source_spacing: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Resample a YX region using an output-to-input physical XY transform.
 
@@ -28,22 +29,33 @@ def resample_region(
     output sample positions, rather than corners, to preserve curved interiors.
     """
     y, x, height, width = region
-    if min(height, width) <= 0 or min(spacing) <= 0 or max_source_bytes <= 0:
+    source_spacing = source_spacing or (reader.resolution, reader.resolution)
+    if min(height, width) <= 0 or min(*spacing, *source_spacing) <= 0 or max_source_bytes <= 0:
         message = "Region size, spacing and memory limit must be positive."
         raise ValueError(message)
     dtype = np.dtype(reader.dtype)
     output_origin = (origin[0] + x * spacing[0], origin[1] + y * spacing[1])
-    field = sitk.TransformToDisplacementField(
-        transform,
-        sitk.sitkVectorFloat64,
-        [width, height],
-        output_origin,
-        spacing,
-    )
-    coords = sitk.GetArrayFromImage(field)
-    coords[..., 0] += output_origin[0] + np.arange(width) * spacing[0]
-    coords[..., 1] += output_origin[1] + np.arange(height)[:, None] * spacing[1]
-    coords /= reader.resolution
+    if transform.IsLinear():
+        coords = np.asarray(
+            [
+                transform.TransformPoint((output_origin[0] + i * spacing[0], output_origin[1] + j * spacing[1]))
+                for j in (0, height - 1)
+                for i in (0, width - 1)
+            ]
+        ).reshape(2, 2, 2)
+    else:
+        field = sitk.TransformToDisplacementField(
+            transform,
+            sitk.sitkVectorFloat64,
+            [width, height],
+            output_origin,
+            spacing,
+        )
+        coords = sitk.GetArrayFromImage(field)
+        del field
+        coords[..., 0] += output_origin[0] + np.arange(width) * spacing[0]
+        coords[..., 1] += output_origin[1] + np.arange(height)[:, None] * spacing[1]
+    coords /= source_spacing
     if not np.all(np.isfinite(coords)):
         message = "Transformation produced non-finite source coordinates."
         raise ValueError(message)
@@ -66,7 +78,7 @@ def resample_region(
         else:
             split = width // 2
             regions = [(y, x, height, split), (y, x + split, height, width - split)]
-        del coords, field
+        del coords
         for part_y, part_x, part_h, part_w in regions:
             result[part_y - y : part_y - y + part_h, part_x - x : part_x - x + part_w] = resample_region(
                 reader,
@@ -76,14 +88,18 @@ def resample_region(
                 spacing=spacing,
                 region=(part_y, part_x, part_h, part_w),
                 max_source_bytes=max_source_bytes,
+                source_spacing=source_spacing,
             )
         return result
-    pixels = reader.get_channel(channel, split_rgb=True)[top:bottom, left:right]
+    if channel >= 3 and reader.is_rgb:
+        pixels = reader.get_channel(0, split_rgb=False)[top:bottom, left:right, channel]
+    else:
+        pixels = reader.get_channel(channel, split_rgb=True)[top:bottom, left:right]
     if hasattr(pixels, "compute"):
         pixels = pixels.compute()
     image = sitk.GetImageFromArray(np.asarray(pixels))
-    image.SetSpacing((reader.resolution, reader.resolution))
-    image.SetOrigin((left * reader.resolution, top * reader.resolution))
+    image.SetSpacing(source_spacing)
+    image.SetOrigin((left * source_spacing[0], top * source_spacing[1]))
     resampled = sitk.Resample(
         image,
         [width, height],

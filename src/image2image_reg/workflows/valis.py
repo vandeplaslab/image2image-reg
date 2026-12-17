@@ -1,4 +1,4 @@
-"""Valis interface."""
+"""Valis interface, backed by the `image2image_valis` package."""
 
 from __future__ import annotations
 
@@ -19,11 +19,13 @@ from image2image_reg.enums import WriterMode
 from image2image_reg.workflows._base import Workflow
 
 if ty.TYPE_CHECKING:
+    from image2image_valis.project import Project
+
     from image2image_reg.workflows.elastix import ElastixReg
 
 logger = logger.bind(src="Valis")
 
-HAS_VALIS = is_installed("valis") and is_installed("pyvips")
+HAS_VALIS = is_installed("image2image_valis")
 VALIS_ENV_VAR = "I2REG_ENABLE_VALIS"
 
 
@@ -40,12 +42,12 @@ class ValisDisabledError(ImportError):
 
 
 class ValisReg(Workflow):
-    """Registration using Valis."""
+    """Registration using Valis (the `image2image_valis` implementation)."""
 
     CONFIG_NAME = "valis.config.json"
     EXTENSION = ".valis"
 
-    _registrar: ty.Any = None
+    _registrar: Project | None = None
 
     def __init__(
         self,
@@ -84,15 +86,14 @@ class ValisReg(Workflow):
         self.feature_detector: str = feature_detector
         self.feature_matcher: str = feature_matcher
         if not HAS_VALIS:
-            logger.warning("Valis is not installed. Please install it to use this functionality.")
+            logger.warning("image2image-valis is not installed. Please install it to use this functionality.")
 
     @property
     def is_registered(self) -> bool:
         """Check if the project has been registered."""
-        from image2image_reg.valis.utilities import get_registrar_path
+        from image2image_reg.valis.utilities import get_project_dir
 
-        registrar_path = get_registrar_path(self.project_dir, self.name)
-        return registrar_path.exists()
+        return (get_project_dir(self.project_dir) / "project.json").exists()
 
     @classmethod
     def from_path(
@@ -282,6 +283,7 @@ class ValisReg(Workflow):
     ) -> None:
         """Clear existing data."""
         from image2image_reg.utils.utilities import _safe_delete
+        from image2image_reg.valis.utilities import get_project_dir
 
         if clear_all:
             cache = image = valis = metadata = True
@@ -292,23 +294,12 @@ class ValisReg(Workflow):
                 _safe_delete(file)
             _safe_delete(self.cache_dir)
 
-        if metadata:
-            for sub_directory in [
-                "masks",
-                "matches-initial",
-                "matches-final",
-                "overlaps",
-                "processed",
-                "micro_registration",
-                "registered",
-                "rigid_registration",
-                "non_rigid_registration",
-                "deformation_fields",
-            ]:
-                directory = self.project_dir / sub_directory
-                for file in directory.glob("*"):
-                    _safe_delete(file)
-                _safe_delete(directory)
+        if metadata:  # quality-control images and the summary table; the registration itself is kept
+            directory = get_project_dir(self.project_dir) / "qc"
+            for file in directory.glob("*"):
+                _safe_delete(file)
+            _safe_delete(directory)
+            _safe_delete(get_project_dir(self.project_dir) / "summary.csv")
 
         if image:
             for file in self.image_dir.glob("*"):
@@ -316,10 +307,11 @@ class ValisReg(Workflow):
             _safe_delete(self.image_dir)
 
         if valis:
-            directory = self.project_dir / "data"
+            directory = get_project_dir(self.project_dir)
             for file in directory.glob("*"):
                 _safe_delete(file)
             _safe_delete(directory)
+            self._registrar = None
 
     @property
     def filelist(self) -> list[PathLike]:
@@ -345,9 +337,10 @@ class ValisReg(Workflow):
         if not name and not path:
             self._reference = None
         else:
-            modality = self.get_modality(name, path)
+            # modality paths are stored resolved, so resolve relative/symlinked paths before comparing
+            modality = self.get_modality(name, Path(path).resolve() if path else None)
             if not modality:
-                raise ValueError(f"Modality {name} not found.")
+                raise ValueError(f"Modality {name or path} not found.")
             if not modality.path.exists():
                 raise ValueError(f"Path {modality.path} does not exist.")
             self._reference = modality.name
@@ -375,135 +368,124 @@ class ValisReg(Workflow):
         return None
 
     @property
-    def registrar(self) -> ty.Any:
-        """Load registrar or retrieve it."""
+    def registrar(self) -> Project | None:
+        """Return the registered `image2image_valis` project, or None when the project is not registered."""
         if self._registrar is None:
-            from valis.valtils import get_name
+            from image2image_reg.valis.utilities import load_project
 
-            from image2image_reg.valis.utilities import get_valis_registrar_alt, update_registrar_paths
-
-            self._registrar = get_valis_registrar_alt(self.project_dir, self.name, init_jvm=True)
-            if self._registrar:
-                for modality in self.modalities.values():
-                    try:
-                        slide_obj = self._registrar.get_slide(get_name(str(modality.path)))
-                        if slide_obj and not Path(slide_obj.src_f).exists() and modality.path.exists():
-                            slide_obj.src_f = str(modality.path)
-                            logger.info(f"Set source file for '{modality.name}' to '{slide_obj.src_f}'")
-                    except UnboundLocalError:
-                        pass
-                update_registrar_paths(self._registrar, self.project_dir)
-            logger.trace(f"Loaded registrar from '{self.project_dir}'.")
+            self._registrar = load_project(self.project_dir)
+            if self._registrar is not None:
+                logger.trace(f"Loaded registration from '{self._registrar.directory}'.")
+                self._update_slide_paths(self._registrar)
         return self._registrar
+
+    def _update_slide_paths(self, project: Project) -> None:
+        """Point slides whose image was moved after the registration to the current path of their modality."""
+        from image2image_valis.errors import ProjectError
+
+        from image2image_reg.valis.utilities import get_slide_name
+
+        for name in self.get_image_modalities(with_attachment=False):
+            path = Path(self.modalities[name].path)
+            slide = get_slide_name(path)
+            if slide not in project.names or not path.exists():
+                continue
+            try:
+                project.slide_path(slide)
+            except ProjectError:
+                logger.info(f"Image of '{slide}' was moved; using '{path}'.")
+                project.slide(slide).path_absolute = str(path.resolve())
+
+    def _mergeable_groups(self) -> dict[str, list[str]]:
+        """Return the merge groups that can be written: registered image modalities sharing one data type."""
+        from image2image_valis.io import get_reader
+
+        registered = set(self.get_image_modalities(with_attachment=False))
+        groups: dict[str, list[str]] = {}
+        for merge_name, names in self.merge_modalities.items():
+            not_registered = [name for name in names if name not in registered]
+            if not_registered:
+                logger.warning(
+                    f"Cannot merge '{merge_name}': {not_registered} are not registered image modalities"
+                    " (attachment images cannot be merged in the Valis workflow)."
+                )
+                continue
+            dtypes = set()
+            for name in names:
+                reader = get_reader(self.modalities[name].path)
+                dtypes.add(str(reader.dtype))
+                reader.close()
+            if len(dtypes) > 1:
+                logger.warning(f"Cannot merge '{merge_name}': the images have different data types {sorted(dtypes)}.")
+                continue
+            groups[merge_name] = list(names)
+        return groups
 
     def register(self, **kwargs: ty.Any) -> None:
         """Co-register images."""
-        from valis import registration
-
         from image2image_reg.valis.utilities import (
-            get_feature_detector,
-            get_feature_matcher,
-            get_micro_registration_dimension,
+            build_settings,
+            get_processor,
+            get_project_dir,
+            get_slide_name,
+            require_image2image_valis,
+            run_micro_registration,
         )
 
-        # get filelist
+        require_image2image_valis()
+        from image2image_valis.io import get_reader
+        from image2image_valis.pipeline import register, write_qc
+
+        if self.registrar is not None:
+            logger.info(f"Project is already registered ('{self._registrar.directory}').")
+            return
+
         filelist = self.filelist
-        filelist = [str(s) for s in filelist]
         logger.info(f"Filelist has {len(filelist)} images.")
-        # get reference
         reference = self.reference_path
         logger.info(f"Reference image: {reference}")
-        # get detector
-        feature_detector_cls = get_feature_detector(self.feature_detector)
-        logger.info(f"Feature detector: {feature_detector_cls}")
-        # get matcher
-        feature_matcher_cls = get_feature_matcher(self.feature_matcher)
-        logger.info(f"Feature matcher: {feature_matcher_cls}")
-        # Print configuration
         logger.info(f"Check for reflections: {self.check_for_reflections}")
         logger.info(f"Non-rigid registration: {self.non_rigid_registration}")
         logger.info(f"Micro-registration: {self.micro_registration}; fraction: {self.micro_registration_fraction}")
 
-        kws = {}
-        if not self.non_rigid_registration:
-            kws["non_rigid_registrar_cls"] = None
-
-        channel_kws = get_channel_kws(self)
-
-        # initialize java
-        registration.init_jvm()
+        modality_by_path = {
+            Path(self.modalities[name].path).resolve(): self.modalities[name]
+            for name in self.get_image_modalities(with_attachment=False)
+        }
+        readers = [get_reader(path) for path in filelist]
         with MeasureTimer() as main_timer:
             try:
-                # get registrar
-                registrar_path = self.project_dir / "data" / f"{self.name}_registrar.pickle"
-                if registrar_path.exists():
-                    registrar = self.registrar
-                    logger.info(f"Loaded registrar from '{registrar_path}'.")
-                else:
-                    registrar = registration.Valis(
-                        str(self.project_dir),
-                        str(self.project_dir),
-                        name=self.name,
-                        image_type="fluorescence",  # should it be auto
-                        imgs_ordered=True,
-                        img_list=filelist,
-                        reference_img_f=str(reference) if reference else None,
-                        align_to_reference=reference is not None,
-                        check_for_reflections=self.check_for_reflections,
-                        feature_detector_cls=feature_detector_cls,
-                        matcher=feature_matcher_cls,
-                        **kws,
-                    )
-                    registrar.dst_dir = str(self.project_dir)
-                    registrar.set_dst_paths()
+                processors = {}
+                for path, reader in zip(filelist, readers, strict=True):
+                    modality = modality_by_path[Path(path).resolve()]
+                    processor = get_processor(modality.preprocessing, reader.is_rgb, reader.channel_names)
+                    if processor is not None:
+                        processors[get_slide_name(path)] = processor
+                settings = build_settings(
+                    feature_detector=self.feature_detector,
+                    feature_matcher=self.feature_matcher,
+                    reference=get_slide_name(reference) if reference else None,
+                    check_for_reflections=self.check_for_reflections,
+                    non_rigid=self.non_rigid_registration,
+                    slide_processors=processors,
+                )
+                with MeasureTimer() as timer:
+                    project = register(readers, get_project_dir(self.project_dir), settings, name=self.name)
+                logger.info(f"Registered low-res images in {timer()}")
+            finally:
+                for reader in readers:
+                    reader.close()
 
-                    with MeasureTimer() as timer:
-                        registrar.register(processor_dict=channel_kws)
-                    logger.info(f"Registered low-res images in {timer()}")
+            if self.micro_registration:
+                run_micro_registration(project, self.micro_registration_fraction, self.non_rigid_registration)
 
-                    # We can also plot the high resolution matches using `Valis.draw_matches`:
-                    try:
-                        with MeasureTimer() as timer:
-                            matches_dst_dir = Path(registrar.dst_dir) / "matches-initial"
-                            registrar.draw_matches(matches_dst_dir)
-                        logger.info(f"Exported matches in {timer()}")
-                    except Exception as exc:
-                        logger.exception(f"Failed to export matches {exc}.")
-
-                    # Calculate what `max_non_rigid_registration_dim_px` needs to be to do non-rigid registration on an
-                    # image that is proportion of the full resolution.
-                    if self.micro_registration:
-                        micro_reg_size = get_micro_registration_dimension(registrar, self.micro_registration_fraction)
-                        logger.info(f"Micro-registering using {micro_reg_size} pixels.")
-
-                        # Perform high resolution non-rigid registration
-                        try:
-                            with MeasureTimer() as timer:
-                                registrar.register_micro(
-                                    max_non_rigid_registration_dim_px=micro_reg_size,
-                                    processor_dict=channel_kws,
-                                    reference_img_f=str(reference) if reference else None,
-                                    align_to_reference=reference is not None,
-                                )
-                                logger.info(f"Registered high-res images in {timer()}")
-                        except Exception as exc:
-                            logger.exception(f"Error during micro registration: {exc}")
-                            self.micro_registration = False
-
-                    # We can also plot the high resolution matches using `Valis.draw_matches`:
-                    try:
-                        with MeasureTimer() as timer:
-                            matches_dst_dir = Path(registrar.dst_dir) / "matches-final"
-                            registrar.draw_matches(matches_dst_dir)
-                        logger.info(f"Exported matches in {timer()}")
-                    except Exception as exc:
-                        logger.exception(f"Failed to export matches: {exc}.")
-                # set registrar
-                self._registrar = registrar
+            try:
+                with MeasureTimer() as timer:
+                    write_qc(project)
+                logger.info(f"Exported overlap images in {timer()}")
             except Exception as exc:
-                registration.kill_jvm()
-                logger.exception(f"Error during registration: {exc}")
-                raise
+                logger.exception(f"Failed to export overlap images: {exc}.")
+            self._registrar = project
         logger.info(f"Completed registration in {main_timer()}")
 
     def write(
@@ -525,14 +507,24 @@ class ValisReg(Workflow):
         overwrite: bool = False,
         **kwargs: ty.Any,
     ) -> list | None:
-        """Export images after applying transformation."""
+        """Export images after applying transformation.
+
+        Images are always written as OME-TIFF. All image modalities are registered, so `write_not_registered` has
+        nothing to write.
+        """
         if not self.registrar:
             raise ValueError("Registrar not found. Please register first.")
+        if not fmt.startswith("ome-tiff"):
+            logger.warning(f"Output format '{fmt}' is not supported by the Valis workflow; writing OME-TIFF.")
         if write_attached:
             write_attached_images = write_attached_points = write_attached_shapes = True
 
         if n_parallel is None or n_parallel < 1:
             n_parallel = 1
+
+        merge_groups = self._mergeable_groups() if write_merged and self.merge_modalities else {}
+        # only skip images whose merge can be written, otherwise they would be lost
+        merged = {name for names in merge_groups.values() for name in names} if remove_merged else set()
 
         paths = []
         # export registered images
@@ -544,6 +536,7 @@ class ValisReg(Workflow):
                     as_uint8=as_uint8,
                     rename=rename,
                     overwrite=overwrite,
+                    exclude=merged,
                 ),
             )
 
@@ -562,6 +555,8 @@ class ValisReg(Workflow):
                     overwrite=overwrite,
                 ),
             )
+        if merge_groups:
+            paths.extend(self._export_merged_images(merge_groups, tile_size=tile_size, overwrite=overwrite))
         return paths
 
     def _export_registered_images(
@@ -571,14 +566,17 @@ class ValisReg(Workflow):
         as_uint8: bool | None = None,
         rename: bool = False,
         overwrite: bool = False,
+        exclude: ty.Collection[str] = (),
     ) -> list[Path]:
         from image2image_reg.valis.transform import transform_registered_image
 
         path_to_name_map = {Path(modality.path): modality.name for modality in self.modalities.values()}
+        names = [name for name in self.get_image_modalities(with_attachment=False) if name not in exclude]
+        if not names:
+            return []
 
-        paths = []
         with MeasureTimer() as timer:
-            paths_ = transform_registered_image(
+            paths = transform_registered_image(
                 self.registrar,
                 self.image_dir,
                 non_rigid=self.non_rigid_registration,
@@ -587,10 +585,37 @@ class ValisReg(Workflow):
                 overwrite=overwrite,
                 path_to_name_map=path_to_name_map,
                 rename=rename,
+                paths=[self.modalities[name].path for name in names],
             )
-            paths.extend(paths_)
         if paths:
             logger.info(f"Exported registered images in {timer()}")
+        return paths
+
+    def _export_merged_images(
+        self, groups: dict[str, list[str]], tile_size: int = 512, overwrite: bool = False
+    ) -> list[Path]:
+        from image2image_reg.valis.transform import merge_registered_images
+
+        paths = []
+        with MeasureTimer() as timer:
+            for merge_name, names in groups.items():
+                filename = "merged-registered" if self.name == merge_name else f"{merge_name}_merged-registered"
+                output_path = self.image_dir / f"{filename}.ome.tiff"
+                if output_path.exists() and not overwrite:
+                    logger.trace(f"File {output_path} already exists. Moving on...")
+                    continue
+                paths.append(
+                    merge_registered_images(
+                        self.registrar,
+                        output_path,
+                        [self.modalities[name].path for name in names],
+                        non_rigid=self.non_rigid_registration,
+                        tile_size=tile_size,
+                        overwrite=overwrite,
+                    )
+                )
+        if paths:
+            logger.info(f"Exported merged images in {timer()}")
         return paths
 
     def _export_attachment_shapes(self, n_parallel: int = 1, overwrite: bool = False) -> list[Path]:
@@ -603,7 +628,7 @@ class ValisReg(Workflow):
         with MeasureTimer() as timer:
             for _name, attached_dict in tqdm(self.attachment_shapes.items(), desc="Exporting attachment shapes..."):
                 attached_to = attached_dict["attach_to"]
-                # get pixel size - if the pixel size is not 1.0, then data is in physical, otherwise index coordinates
+                # get pixel size - if the pixel size is not 1.0, then data is in index, otherwise physical coordinates
                 source_pixel_size = attached_dict["pixel_size"]  # source pixel size
                 attach_to_modality = self.modalities[attached_to]
 
@@ -615,7 +640,6 @@ class ValisReg(Workflow):
                     source_pixel_size=source_pixel_size,
                     overwrite=overwrite,
                     non_rigid=self.non_rigid_registration,
-                    as_image=True,
                 )
                 paths.extend(paths_)
         if paths:
@@ -632,7 +656,7 @@ class ValisReg(Workflow):
         with MeasureTimer() as timer:
             for _name, attached_dict in tqdm(self.attachment_points.items(), desc="Exporting attachment shapes..."):
                 attached_to = attached_dict["attach_to"]
-                # get pixel size - if the pixel size is not 1.0, then data is in physical, otherwise index coordinates
+                # get pixel size - if the pixel size is not 1.0, then data is in index, otherwise physical coordinates
                 source_pixel_size = attached_dict["pixel_size"]
                 attach_to_modality = self.modalities[attached_to]
 
@@ -644,7 +668,6 @@ class ValisReg(Workflow):
                     source_pixel_size=source_pixel_size,
                     overwrite=overwrite,
                     non_rigid=self.non_rigid_registration,
-                    as_image=True,
                 )
                 paths.extend(paths_)
         if paths:
@@ -754,8 +777,6 @@ def get_config(
 
 def parse_config(config: dict[str, ty.Any]) -> dict[str, ty.Any]:
     """Parse configuration."""
-    from image2image_reg.valis.utilities import get_preprocessor
-
     if not config:
         raise ValueError("Configuration is empty.")
     if not isinstance(config, dict):
@@ -769,16 +790,12 @@ def parse_config(config: dict[str, ty.Any]) -> dict[str, ty.Any]:
     if not config["filelist"]:
         raise ValueError("Filelist is empty.")
 
-    # validate and reformat channel_kws
-    channel_names = {}
+    # validate channel_kws: {name: [method, kws]}
     for name, kws in config.get("channel_kws", {}).items():
         if not isinstance(kws, list):
             raise ValueError(f"Channel keyword arguments for {name} must be a list.")
         if len(kws) != 2:
             raise ValueError(f"Channel keyword arguments for {name} must have 2 elements.")
-        preprocessor, kws = kws
-        channel_names[name] = [get_preprocessor(preprocessor), kws]
-    config["channel_kws"] = channel_names
     return config
 
 
@@ -795,9 +812,12 @@ def valis_init_configuration(
 ):
     """Create Valis configuration."""
     from natsort import natsorted, ns
-    from valis import valtils
 
-    from image2image_reg.valis.utilities import get_feature_detector_str, get_preprocessing_for_path
+    from image2image_reg.valis.utilities import (
+        get_feature_detector_str,
+        get_preprocessing_for_path,
+        get_slide_name,
+    )
 
     logger.info(f"Creating configuration for '{project_name}' in '{output_dir}'")
 
@@ -822,7 +842,7 @@ def valis_init_configuration(
 
     channel_kws = {}
     for path in filelist:
-        name = valtils.get_name(str(path))
+        name = get_slide_name(path)
         channel_kws[name] = get_preprocessing_for_path(path)
         logger.trace(f"Preprocessing for {name}: {channel_kws[name]}")
 
@@ -830,7 +850,7 @@ def valis_init_configuration(
     attachment_shapes = {}
     attachment_points = {}
     for path in filelist:
-        name = valtils.get_name(str(path))
+        name = get_slide_name(path)
         attachment_images[name] = []
         attachment_shapes[name] = []
         attachment_points[name] = []
@@ -866,27 +886,47 @@ def valis_registration(
     filelist: list[PathLike],
     reference: PathLike | None,
     output_dir: PathLike,
-    channel_kws: dict[str, str] | PathLike = None,
+    channel_kws: dict[str, list] | None = None,
     check_for_reflections: bool = True,
     micro_reg_fraction: float = 0.25,
     non_rigid: bool = False,
     micro_reg: bool = False,
     feature_detector: str = "sensitive_vgg",
-    **kwargs,
+    **kwargs: ty.Any,
 ) -> None:
-    """Valis-based registration."""
-    from koyo.timer import MeasureTimer
-    from natsort import natsorted
-    from valis import registration
+    """Valis-based registration of a list of images (the `simple-valis` workflow).
 
+    The registration is saved to `<output_dir>/<project_name>/data` and the registered images are written to
+    `<output_dir>/<project_name>/registered`. `channel_kws` maps slide names to `[method, kws]`; `kws` are only used
+    by `I2RegPreprocessor`.
+    """
+    from natsort import natsorted
+
+    from image2image_reg.models import Preprocessing
     from image2image_reg.valis.transform import transform_attached_image, transform_registered_image
     from image2image_reg.valis.utilities import (
-        get_feature_detector,
-        get_micro_registration_dimension,
-        get_slide_path,
+        build_settings,
+        get_processor,
+        get_project_dir,
+        get_slide_name,
+        load_project,
+        require_image2image_valis,
+        run_micro_registration,
     )
 
+    require_image2image_valis()
+    from image2image_valis.io import get_reader
+    from image2image_valis.pipeline import register
+
     output_dir = Path(output_dir)
+    # configuration files written by `valis_init_configuration` use `non_rigid_reg`
+    non_rigid = kwargs.pop("non_rigid_reg", non_rigid)
+    attached_images = kwargs.pop("attachment_images", None) or {}
+    for key in ("attachment_shapes", "attachment_points"):
+        if any((kwargs.pop(key, None) or {}).values()):  # the configuration lists an empty list per slide
+            logger.warning(f"'{key}' are not transformed by the simple Valis workflow.")
+    if kwargs:
+        logger.warning(f"Unused keyword arguments: {kwargs}")
 
     filelist = natsorted(filelist)
     filelist = [Path(path) for path in filelist]
@@ -903,121 +943,54 @@ def valis_registration(
             raise ValueError(f"{reference} not in filelist.")
     logger.info(f"Reference image: {reference}")
 
-    feature_detector_cls = get_feature_detector(feature_detector)
-    logger.info(f"Feature detector: {feature_detector_cls}")
-
-    # initialize java
-    registration.init_jvm()
-
-    filelist = [str(s) for s in filelist]
-
-    kws = {}
-    if not non_rigid:
-        kws["non_rigid_registrar_cls"] = None
-
-    if kwargs:
-        logger.warning(f"Unused keyword arguments: {kwargs}")
-
+    project_dir = output_dir / project_name
     with MeasureTimer() as main_timer:
-        try:
-            registrar_path = output_dir / project_name / "data" / f"{project_name}_registrar.pickle"
-            if registrar_path.exists():
-                import pickle
-
-                with open(registrar_path, "rb") as f:
-                    registrar = pickle.load(f)
-            else:
-                registrar = registration.Valis(
-                    str(output_dir),
-                    str(output_dir),
-                    name=project_name,
-                    image_type="fluorescence",
-                    imgs_ordered=True,
-                    img_list=filelist,
-                    reference_img_f=str(reference) if reference else None,
-                    align_to_reference=reference is not None,
+        project = load_project(project_dir)
+        if project is None:
+            readers = [get_reader(path) for path in filelist]
+            try:
+                processors = {}
+                for path, reader in zip(filelist, readers, strict=True):
+                    name = get_slide_name(path)
+                    method, kws = (channel_kws or {}).get(name, (None, {}))
+                    if method in ("I2RegPreprocessor", "i2r"):
+                        preprocessing = Preprocessing(method=method, **kws)
+                    else:
+                        if kws:
+                            logger.warning(f"Parameters {list(kws)} of '{method}' are not used by image2image-valis.")
+                        preprocessing = Preprocessing(method=method)
+                    processor = get_processor(preprocessing, reader.is_rgb, reader.channel_names)
+                    if processor is not None:
+                        processors[name] = processor
+                settings = build_settings(
+                    feature_detector=feature_detector,
+                    reference=get_slide_name(reference) if reference else None,
                     check_for_reflections=check_for_reflections,
-                    feature_detector_cls=feature_detector_cls,
-                    **kws,
+                    non_rigid=non_rigid,
+                    slide_processors=processors,
                 )
-
                 with MeasureTimer() as timer:
-                    registrar.register(processor_dict=channel_kws)
+                    project = register(readers, get_project_dir(project_dir), settings, name=project_name)
                 logger.info(f"Registered low-res images in {timer()}")
+            finally:
+                for reader in readers:
+                    reader.close()
 
-                # We can also plot the high resolution matches using `Valis.draw_matches`:
-                try:
-                    with MeasureTimer() as timer:
-                        matches_dst_dir = Path(registrar.dst_dir) / "matches-initial"
-                        registrar.draw_matches(matches_dst_dir)
-                    logger.info(f"Exported matches in {timer()}")
-                except Exception:  # type: ignore
-                    logger.exception("Failed to export matches.")
+            if micro_reg:
+                run_micro_registration(project, micro_reg_fraction, non_rigid)
 
-                # Calculate what `max_non_rigid_registration_dim_px` needs to be to do non-rigid registration on an
-                # image that is proportion of the full resolution.
-                if micro_reg:
-                    micro_reg_size = get_micro_registration_dimension(registrar, micro_reg_fraction)
-                    logger.info(f"Micro-registering using {micro_reg_size} pixels.")
+        # export images to OME-TIFFs
+        with MeasureTimer() as timer:
+            registered_dir = project_dir / "registered"
+            registered_dir.mkdir(exist_ok=True, parents=True)
+            transform_registered_image(project, registered_dir, non_rigid=non_rigid)
+        logger.info(f"Exported registered images in {timer()}")
 
-                    # Perform high resolution non-rigid registration
-                    with MeasureTimer() as timer:
-                        try:
-                            registrar.register_micro(
-                                max_non_rigid_registration_dim_px=micro_reg_size,
-                                processor_dict=channel_kws,
-                                reference_img_f=str(reference) if reference else None,
-                                align_to_reference=reference is not None,
-                            )
-                            logger.info(f"Registered high-res images in {timer()}")
-                        except Exception as exc:  # type: ignore
-                            logger.exception(f"Error during non-rigid registration: {exc}")
-                            micro_reg = False
-                            non_rigid = False
-
-                # We can also plot the high resolution matches using `Valis.draw_matches`:
-                try:
-                    with MeasureTimer() as timer:
-                        matches_dst_dir = Path(registrar.dst_dir) / "matches-final"
-                        registrar.draw_matches(matches_dst_dir)
-                    logger.info(f"Exported matches in {timer()}")
-                except Exception as exc:
-                    logger.exception(f"Failed to export matches: {exc}.")
-
-            # export images to OME-TIFFs
-            with MeasureTimer() as timer:
-                registered_dir = output_dir / project_name / "registered"
-                registered_dir.mkdir(exist_ok=True, parents=True)
-                transform_registered_image(registrar, registered_dir, non_rigid=non_rigid)
-            logger.info(f"Exported registered images in {timer()}")
-
-            # export attached images to OME-TIFFs
-            with MeasureTimer() as timer:
-                attached_images = kwargs.get("attachment_images", {})
-                for src_name, attachments in attached_images.items():
-                    src_path = get_slide_path(registrar, src_name)
-                    transform_attached_image(registrar, src_path, attachments, registered_dir)
-            logger.info(f"Exported attached images in {timer()}")
-
-        except Exception as exc:
-            logger.exception(f"Failed to register images: {exc}")
-            registration.kill_jvm()
-            raise
-        registration.kill_jvm()
+        # export attached images to OME-TIFFs
+        with MeasureTimer() as timer:
+            path_by_name = {get_slide_name(path): path for path in filelist}
+            for src_name, attachments in attached_images.items():
+                if attachments:
+                    transform_attached_image(project, path_by_name[src_name], attachments, registered_dir)
+        logger.info(f"Exported attached images in {timer()}")
     logger.info(f"Completed registration in {main_timer()}")
-
-
-def get_channel_kws(obj: ValisReg) -> dict:
-    """Get channel kws for each file."""
-    from valis import valtils
-
-    from image2image_reg.valis.utilities import get_preprocessor
-
-    channel_kws = {}
-    # iterate over modalities
-    for modality_name in obj.get_image_modalities(with_attachment=False):
-        modality = obj.modalities[modality_name]
-        modality_name = valtils.get_name(str(modality.path))
-        modality_kws = modality.preprocessing.to_valis()
-        channel_kws[modality_name] = [get_preprocessor(modality_kws[0]), modality_kws[1]]
-    return channel_kws
