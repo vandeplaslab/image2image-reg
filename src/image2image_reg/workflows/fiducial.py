@@ -441,8 +441,8 @@ def fit_landmarks(
 
     Unlike :func:`register_fiducial`, every pair is used without outlier rejection or held-out checks. The linear
     model needs at least 3 (affine) or 2 (similarity) pairs. TPS needs at least 3 pairs and B-spline at least 24;
-    with fewer, the linear transform is returned with a warning. Sizes are XY pixel counts and spacings XY
-    micrometers per pixel.
+    with fewer, the linear transform is returned with a warning. The linear part is the one image2image projects
+    (.i2r.json) re-estimate from the same landmarks. Sizes are XY pixel counts and spacings XY micrometers per pixel.
     """
     if model not in ("affine", "similarity") or nonlinear_model not in (None, "bspline", "tps"):
         msg = "Unknown fiducial linear or nonlinear model."

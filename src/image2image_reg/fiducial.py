@@ -388,26 +388,24 @@ def _fit_spline(
 
 
 def _fit_linear(reference: NDArray, moving: NDArray, model: LinearModel) -> NDArray[np.float64]:
-    """Least-squares reference-to-moving 2 x 3 matrix from all landmark pairs, without outlier rejection."""
+    """Reference-to-moving 2 x 3 matrix from all landmark pairs, without outlier rejection.
+
+    The moving-to-reference transform is estimated with scikit-image and inverted. image2image projects
+    (.i2r.json) re-estimate their transform from the stored landmarks in exactly this way, so both agree.
+    """
+    from skimage.transform import estimate_transform
+
     minimum = 3 if model == "affine" else 2
     if len(reference) < minimum:
         msg = f"A {model} fit needs at least {minimum} landmark pairs, got {len(reference)}."
         raise ValueError(msg)
-    x, y = reference.T
-    ones, zeros = np.ones_like(x), np.zeros_like(x)
-    if model == "affine":
-        design = np.column_stack((x, y, ones))
-        solution, _, rank, _ = np.linalg.lstsq(design, moving, rcond=None)
-        matrix = solution.T
-        degenerate = rank < 3
-    else:
-        # x' = a x - b y + tx, y' = b x + a y + ty
-        design = np.vstack((np.column_stack((x, -y, ones, zeros)), np.column_stack((y, x, zeros, ones))))
-        (a, b, tx, ty), _, rank, _ = np.linalg.lstsq(design, np.concatenate(moving.T), rcond=None)
-        matrix = np.array([[a, -b, tx], [b, a, ty]])
-        degenerate = rank < 4
-    determinant = np.linalg.det(matrix[:, :2])
-    if degenerate or not np.isfinite(matrix).all() or abs(determinant) < 1e-8:
+    # scikit-image returns a finite but arbitrary affine for collinear points, so check the point sets first.
+    degenerate = any(
+        np.linalg.matrix_rank(np.column_stack((points, np.ones(len(points))))) < minimum
+        for points in (reference, moving)
+    )
+    params = None if degenerate else getattr(estimate_transform(model, moving, reference), "params", None)
+    if params is None or not np.isfinite(params).all() or abs(np.linalg.det(params[:2, :2])) < 1e-8:
         msg = "Landmarks are collinear or coincident, so the linear fit is degenerate."
         raise ValueError(msg)
-    return matrix
+    return np.linalg.inv(params)[:2]

@@ -239,6 +239,20 @@ def test_fit_landmarks_recovers_linear_map(model: LinearModel) -> None:
     )
 
 
+@pytest.mark.parametrize("model", ["affine", "similarity"])
+def test_fit_landmarks_linear_part_matches_i2r_estimate(model: LinearModel) -> None:
+    from skimage.transform import estimate_transform
+
+    rng = np.random.default_rng(3)
+    reference = rng.uniform(0, 330, (9, 2))
+    moving = reference @ [[0.9, 0.15], [-0.2, 1.1]] + [30, -20] + rng.normal(0, 4, (9, 2))
+    result = _fit(reference, moving, model=model)
+    # image2image projects re-estimate moving -> fixed from YX pixel landmarks with scikit-image
+    expected = estimate_transform(model, moving[:, ::-1], reference[:, ::-1])
+    mapped = result.transform.map_reference_points(reference)
+    np.testing.assert_allclose(expected(mapped[:, ::-1])[:, ::-1], reference, atol=1e-8)
+
+
 def test_fit_landmarks_rejects_bad_input() -> None:
     with pytest.raises(ValueError, match="paired"):
         _fit(np.zeros((3, 2)), np.zeros((4, 2)))
