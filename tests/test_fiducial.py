@@ -14,7 +14,17 @@ from click.testing import CliRunner
 
 from image2image_reg.cli import cli
 from image2image_reg.fiducial import _fit_spline
-from image2image_reg.workflows.fiducial import FiducialImage, FiducialTransform, _Grid, register_fiducial
+from image2image_reg.workflows.fiducial import (
+    FiducialImage,
+    FiducialTransform,
+    LandmarkFit,
+    _Grid,
+    detect_landmarks,
+    fit_landmarks,
+    load_landmarks,
+    register_fiducial,
+    save_landmarks,
+)
 
 if TYPE_CHECKING:
     from image2image_reg.fiducial import Detector, LinearModel, Matcher, NonlinearModel, Selection
@@ -197,3 +207,104 @@ def test_fiducial_export_preserves_rgb_extra_sample_and_reference_spacing(tmp_pa
         assert image.pages[0].extrasamples == (tifffile.EXTRASAMPLE.UNASSALPHA,)
         assert 'PhysicalSizeX="0.25"' in image.ome_metadata
         assert 'PhysicalSizeY="0.5"' in image.ome_metadata
+
+
+def _fit(reference: np.ndarray, moving: np.ndarray, **kwargs: object) -> LandmarkFit:
+    return fit_landmarks(
+        reference,
+        moving,
+        reference_size=(401, 331),
+        reference_spacing=(0.5, 0.5),
+        moving_size=(450, 380),
+        moving_spacing=(0.4, 0.4),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("model", ["affine", "similarity"])
+def test_fit_landmarks_recovers_linear_map(model: LinearModel) -> None:
+    angle = np.deg2rad(7)
+    linear = 1.1 * np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+    if model == "affine":
+        linear = linear @ np.array([[1.0, 0.1], [0.0, 0.9]])
+    reference = np.array([[20, 30], [350, 40], [60, 300], [380, 310], [200, 160]], dtype=float)
+    # Moving pixels from reference pixels through physical space.
+    moving = ((reference * 0.5) @ linear.T + [12.0, -5.0]) / 0.4
+    result = _fit(reference, moving, model=model)
+    assert result.warning is None
+    assert result.transform.tps is None and result.transform.spline is None
+    np.testing.assert_allclose(result.errors, 0, atol=1e-6)
+    np.testing.assert_allclose(
+        result.transform.map_reference_points([[100, 100]]), ([[50, 50]] @ linear.T + [12, -5]) / 0.4
+    )
+
+
+def test_fit_landmarks_rejects_bad_input() -> None:
+    with pytest.raises(ValueError, match="paired"):
+        _fit(np.zeros((3, 2)), np.zeros((4, 2)))
+    with pytest.raises(ValueError, match="at least 3"):
+        _fit(np.array([[0, 0], [10, 0]]), np.array([[0, 0], [10, 0]]))
+    collinear = np.array([[0, 0], [10, 10], [20, 20], [30, 30]], dtype=float)
+    with pytest.raises(ValueError, match="degenerate"):
+        _fit(collinear, collinear)
+
+
+def test_fit_landmarks_tps_corrects_local_deformation(tmp_path: Path) -> None:
+    rng = np.random.default_rng(3)
+    reference = rng.uniform([10, 10], [390, 320], size=(20, 2))
+    moving = (reference * 0.5 + [5, 3]) / 0.4
+    moving[7] += [6, -4]  # one locally displaced landmark
+    linear = _fit(reference, moving)
+    warped = _fit(reference, moving, nonlinear_model="tps")
+    assert warped.transform.tps is not None
+    assert warped.errors.max() < 0.5
+    assert linear.errors.max() > 3
+    restored = FiducialTransform.load(warped.transform.save(tmp_path / "tps.json"))
+    np.testing.assert_allclose(
+        restored.map_reference_points(reference), warped.transform.map_reference_points(reference)
+    )
+
+
+def test_fit_landmarks_needs_enough_pairs_for_nonlinear() -> None:
+    reference = np.array([[20, 30], [350, 40], [60, 300], [380, 310]], dtype=float)
+    result = _fit(reference, reference, nonlinear_model="bspline")
+    assert result.transform.spline is None
+    assert "at least 24" in result.warning
+
+
+def test_landmark_csv_roundtrip_and_workflow_output(
+    slides: tuple[Path, Path, Path, np.ndarray], tmp_path: Path
+) -> None:
+    reference_px = np.array([[1.5, 2.0], [30.0, 4.0], [7.0, 50.25]])
+    moving_px = reference_px + 1
+    path = save_landmarks(tmp_path / "edited.landmarks.csv", reference_px, moving_px, errors=[0.1, 0.2, 0.3])
+    loaded_reference, loaded_moving = load_landmarks(path)
+    np.testing.assert_array_equal(loaded_reference, reference_px)
+    np.testing.assert_array_equal(loaded_moving, moving_px)
+
+    reference, moving, _, matrix = slides
+    (result,) = register_fiducial(reference, [moving], tmp_path / "batch", max_side=256)
+    loaded_reference, loaded_moving = load_landmarks(result.landmarks)
+    assert len(loaded_reference) >= 3
+    np.testing.assert_allclose(loaded_moving, loaded_reference @ matrix[:, :2].T + matrix[:, 2], atol=3)
+    other = tmp_path / "other.csv"
+    other.write_text("a,b\n1,2\n")
+    with pytest.raises(ValueError, match="not a landmarks CSV"):
+        load_landmarks(other)
+
+
+def test_detect_landmarks_returns_matched_pixel_pairs(slides: tuple[Path, Path, Path, np.ndarray]) -> None:
+    reference, moving, _, matrix = slides
+    reference_px, moving_px = detect_landmarks(reference, moving, max_side=256, max_landmarks=40)
+    assert 3 <= len(reference_px) <= 40
+    np.testing.assert_allclose(moving_px, reference_px @ matrix[:, :2].T + matrix[:, 2], atol=3)
+    fit = fit_landmarks(
+        reference_px,
+        moving_px,
+        reference_size=(512, 384),
+        reference_spacing=(1.0, 1.0),
+        moving_size=(512, 384),
+        moving_spacing=(1.0, 1.0),
+        nonlinear_model="tps",
+    )
+    assert fit.transform.tps is not None

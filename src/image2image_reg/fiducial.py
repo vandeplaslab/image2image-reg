@@ -304,11 +304,11 @@ class _ThinPlateSpline:
         return warped
 
 
-def _spread_controls(points: NDArray) -> NDArray:
+def _spread_controls(points: NDArray, limit: int = _MAX_TPS_LANDMARKS) -> NDArray:
     """Keep a bounded set of controls spread over the matched tissue."""
-    if len(points) <= _MAX_TPS_LANDMARKS:
+    if len(points) <= limit:
         return np.arange(len(points))
-    indices = np.empty(_MAX_TPS_LANDMARKS, dtype=int)
+    indices = np.empty(limit, dtype=int)
     nearest = np.full(len(points), np.inf)
     candidate = np.linalg.norm(points - points.mean(axis=0), axis=1).argmin()
     for i in range(len(indices)):
@@ -319,56 +319,95 @@ def _spread_controls(points: NDArray) -> NDArray:
     return indices
 
 
-def _fit_spline(
-    reference: NDArray, moving: NDArray, matrix: NDArray, extent: NDArray, model: NonlinearModel = "bspline"
-) -> tuple[sitk.BSplineTransform | _ThinPlateSpline | None, str | None]:
-    if len(reference) < 24:
-        return None, "Fewer than 24 usable landmarks for nonlinear fitting."
-    cells = np.unique(np.clip((reference / extent * 4).astype(int), 0, 3), axis=0)
-    if len(cells) < 4:
-        return None, "Landmarks cover fewer than four cells of the reference grid."
+_MIN_SPLINE_LANDMARKS = 24
+
+
+def _fit_controls(
+    reference: NDArray, target: NDArray, extent: NDArray, model: NonlinearModel
+) -> sitk.BSplineTransform | _ThinPlateSpline:
+    """Fit a nonlinear correction that maps reference points onto linearly back-projected targets."""
+    if model == "tps":
+        indices = _spread_controls(reference)
+        return _ThinPlateSpline(
+            reference[indices], target[indices] - reference[indices], float(extent.max()), _TPS_SMOOTHING
+        )
     # Define a small image with the same physical extent as the entire reference slide.
     domain = sitk.Image([32, 32], sitk.sitkUInt8)
     domain.SetSpacing((extent / 31).tolist())
-    target = (moving - matrix[:, 2]) @ np.linalg.inv(matrix[:, :2]).T
+    transform = sitk.LandmarkBasedTransformInitializer(
+        sitk.BSplineTransform(2, 3), reference.ravel(), target.ravel(), [], domain, 6
+    )
+    return sitk.BSplineTransform(transform)
 
-    def fit(indices: NDArray) -> sitk.BSplineTransform | _ThinPlateSpline:
-        if model == "tps":
-            indices = indices[_spread_controls(reference[indices])]
-            return _ThinPlateSpline(
-                reference[indices], target[indices] - reference[indices], float(extent.max()), _TPS_SMOOTHING
-            )
-        transform = sitk.LandmarkBasedTransformInitializer(
-            sitk.BSplineTransform(2, 3), reference[indices].ravel(), target[indices].ravel(), [], domain, 6
-        )
-        return sitk.BSplineTransform(transform)
 
-    def evaluate(spline: sitk.BSplineTransform | _ThinPlateSpline, points: NDArray) -> NDArray:
-        return spline.map_points(points) if isinstance(spline, _ThinPlateSpline) else _map_points(spline, points)
+def _evaluate(spline: sitk.BSplineTransform | _ThinPlateSpline, points: NDArray) -> NDArray:
+    return spline.map_points(points) if isinstance(spline, _ThinPlateSpline) else _map_points(spline, points)
 
-    indices = np.random.default_rng(0).permutation(len(reference))
-    train, test = indices[len(indices) // 5 :], indices[: len(indices) // 5]
-    candidate = fit(train)
-    affine_error = np.linalg.norm(_predict(matrix, reference[test]) - moving[test], axis=1)
-    spline_error = np.linalg.norm(_predict(matrix, evaluate(candidate, reference[test])) - moving[test], axis=1)
-    if not np.isfinite(spline_error).all() or np.median(spline_error) >= np.median(affine_error) * 0.95:
-        return None, "Nonlinear fit did not improve median held-out landmark error by 5%."
-    if np.percentile(spline_error, 95) > np.percentile(affine_error, 95) * 1.05:
-        return None, "Nonlinear fit increased high-percentile held-out landmark error."
-    spline = fit(indices)
+
+def _spline_problem(spline: sitk.BSplineTransform | _ThinPlateSpline, extent: NDArray) -> str | None:
+    """Return a reason when the correction folds the reference grid or extrapolates excessively."""
     # Keep both finite-difference samples inside the spline domain. Outside it SimpleITK returns identity.
     xx, yy = np.meshgrid(*(np.linspace(0.001, 0.999, 32) * size for size in extent))
     samples = np.column_stack((xx.ravel(), yy.ravel()))
     step_x, step_y = extent / 10000
     shift_x, shift_y = np.array([step_x, 0]), np.array([0, step_y])
-    dx = (evaluate(spline, samples + shift_x) - evaluate(spline, samples - shift_x)) / (2 * step_x)
-    dy = (evaluate(spline, samples + shift_y) - evaluate(spline, samples - shift_y)) / (2 * step_y)
+    dx = (_evaluate(spline, samples + shift_x) - _evaluate(spline, samples - shift_x)) / (2 * step_x)
+    dy = (_evaluate(spline, samples + shift_y) - _evaluate(spline, samples - shift_y)) / (2 * step_y)
     jacobian = dx[:, 0] * dy[:, 1] - dx[:, 1] * dy[:, 0]
     if not np.isfinite(jacobian).all() or jacobian.min() < 0.1:
-        return None, "Nonlinear fit folded or compressed the reference grid excessively."
+        return "Nonlinear fit folded or compressed the reference grid excessively."
     if isinstance(spline, _ThinPlateSpline):
         observed = np.linalg.norm(spline.displacement, axis=1).max()
         extrapolated = np.linalg.norm(spline.map_points(samples) - samples, axis=1).max()
         if extrapolated > 3 * observed:
-            return None, "Thin-plate spline extrapolated beyond three times the observed landmark displacement."
-    return spline, None
+            return "Thin-plate spline extrapolated beyond three times the observed landmark displacement."
+    return None
+
+
+def _fit_spline(
+    reference: NDArray, moving: NDArray, matrix: NDArray, extent: NDArray, model: NonlinearModel = "bspline"
+) -> tuple[sitk.BSplineTransform | _ThinPlateSpline | None, str | None]:
+    if len(reference) < _MIN_SPLINE_LANDMARKS:
+        return None, f"Fewer than {_MIN_SPLINE_LANDMARKS} usable landmarks for nonlinear fitting."
+    cells = np.unique(np.clip((reference / extent * 4).astype(int), 0, 3), axis=0)
+    if len(cells) < 4:
+        return None, "Landmarks cover fewer than four cells of the reference grid."
+    target = (moving - matrix[:, 2]) @ np.linalg.inv(matrix[:, :2]).T
+    indices = np.random.default_rng(0).permutation(len(reference))
+    train, test = indices[len(indices) // 5 :], indices[: len(indices) // 5]
+    candidate = _fit_controls(reference[train], target[train], extent, model)
+    affine_error = np.linalg.norm(_predict(matrix, reference[test]) - moving[test], axis=1)
+    spline_error = np.linalg.norm(_predict(matrix, _evaluate(candidate, reference[test])) - moving[test], axis=1)
+    if not np.isfinite(spline_error).all() or np.median(spline_error) >= np.median(affine_error) * 0.95:
+        return None, "Nonlinear fit did not improve median held-out landmark error by 5%."
+    if np.percentile(spline_error, 95) > np.percentile(affine_error, 95) * 1.05:
+        return None, "Nonlinear fit increased high-percentile held-out landmark error."
+    spline = _fit_controls(reference[indices], target[indices], extent, model)
+    reason = _spline_problem(spline, extent)
+    return (None, reason) if reason else (spline, None)
+
+
+def _fit_linear(reference: NDArray, moving: NDArray, model: LinearModel) -> NDArray[np.float64]:
+    """Least-squares reference-to-moving 2 x 3 matrix from all landmark pairs, without outlier rejection."""
+    minimum = 3 if model == "affine" else 2
+    if len(reference) < minimum:
+        msg = f"A {model} fit needs at least {minimum} landmark pairs, got {len(reference)}."
+        raise ValueError(msg)
+    x, y = reference.T
+    ones, zeros = np.ones_like(x), np.zeros_like(x)
+    if model == "affine":
+        design = np.column_stack((x, y, ones))
+        solution, _, rank, _ = np.linalg.lstsq(design, moving, rcond=None)
+        matrix = solution.T
+        degenerate = rank < 3
+    else:
+        # x' = a x - b y + tx, y' = b x + a y + ty
+        design = np.vstack((np.column_stack((x, -y, ones, zeros)), np.column_stack((y, x, zeros, ones))))
+        (a, b, tx, ty), _, rank, _ = np.linalg.lstsq(design, np.concatenate(moving.T), rcond=None)
+        matrix = np.array([[a, -b, tx], [b, a, ty]])
+        degenerate = rank < 4
+    determinant = np.linalg.det(matrix[:, :2])
+    if degenerate or not np.isfinite(matrix).all() or abs(determinant) < 1e-8:
+        msg = "Landmarks are collinear or coincident, so the linear fit is degenerate."
+        raise ValueError(msg)
+    return matrix

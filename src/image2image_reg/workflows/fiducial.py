@@ -23,6 +23,7 @@ from loguru import logger
 
 from image2image_reg.elastix.tiles import resample_region
 from image2image_reg.fiducial import (
+    _MIN_SPLINE_LANDMARKS,
     Detector,
     LinearModel,
     Matcher,
@@ -32,6 +33,8 @@ from image2image_reg.fiducial import (
     _as_affine,
     _detect,
     _Features,
+    _fit_controls,
+    _fit_linear,
     _fit_spline,
     _get_plane,
     _locally_consistent,
@@ -42,6 +45,8 @@ from image2image_reg.fiducial import (
     _ransac,
     _refine,
     _Settings,
+    _spline_problem,
+    _spread_controls,
     _ThinPlateSpline,
 )
 
@@ -277,33 +282,17 @@ def register_fiducial(
     if not moving:
         msg = "Specify a reference image and at least one moving image."
         raise ValueError(msg)
-    if detector not in ("sift", "orb") or matcher not in ("ratio", "mutual"):
-        msg = "Unknown fiducial detector or matcher."
-        raise ValueError(msg)
-    if model not in ("affine", "similarity") or selection not in ("ransac", "neighborhood"):
-        msg = "Unknown fiducial linear model or point selection."
-        raise ValueError(msg)
     if nonlinear_model not in (None, "bspline", "tps"):
         msg = "Unknown fiducial nonlinear model."
         raise ValueError(msg)
     if nonlinear and nonlinear_model is None:
         nonlinear_model = "bspline"
-    if (
-        max_side < 64
-        or min_inliers < 3
-        or max_features < min_inliers
-        or refine_tiles < 1
-        or not 0 < ratio < 1
-        or not 0 < ransac_threshold < np.inf
-    ):
-        msg = "Invalid fiducial image size, feature count, match ratio, or RANSAC threshold."
-        raise ValueError(msg)
+    settings = _make_settings(
+        detector, matcher, selection, model, ratio, ransac_threshold, min_inliers, max_features, refine_tiles, max_side
+    )
     if export and (tile_size < 16 or tile_size % 16):
         msg = "TIFF tile size must be a positive multiple of 16."
         raise ValueError(msg)
-    settings = _Settings(
-        detector, matcher, selection, model, ratio, ransac_threshold, min_inliers, max_features, refine_tiles
-    )
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     reference = reference if isinstance(reference, FiducialImage) else FiducialImage(reference)
@@ -312,15 +301,7 @@ def register_fiducial(
     reference_started = perf_counter()
     reference_reader = _open_reader(reference.path)
     try:
-        ref_grid = _Grid.from_reader(reference_reader, reference.spacing)
-        ref_plane = _get_plane(reference_reader, ref_grid.spacing, reference.channel, reference.preprocessing, max_side)
-        ref_features = _detect(ref_plane, detector, max_features, np.zeros(2, dtype=int), ref_plane.size)
-        if len(ref_features.points) < min_inliers:
-            msg = f"Reference image has only {len(ref_features.points)} usable keypoints."
-            raise ValueError(msg)
-        ref_fine = _get_plane(
-            reference_reader, ref_grid.spacing, reference.channel, reference.preprocessing, max_side * 4
-        )
+        ref_grid, ref_features, ref_fine = _prepare_reference(reference_reader, reference, settings, max_side)
         reference_seconds = perf_counter() - reference_started
         for index, image in enumerate(images, 1):
             path = Path(image.path)
@@ -384,6 +365,228 @@ def register_fiducial(
         },
     )
     return results
+
+
+def _make_settings(
+    detector: Detector,
+    matcher: Matcher,
+    selection: Selection,
+    model: LinearModel,
+    ratio: float,
+    ransac_threshold: float,
+    min_inliers: int,
+    max_features: int,
+    refine_tiles: int,
+    max_side: int,
+) -> _Settings:
+    if detector not in ("sift", "orb") or matcher not in ("ratio", "mutual"):
+        msg = "Unknown fiducial detector or matcher."
+        raise ValueError(msg)
+    if model not in ("affine", "similarity") or selection not in ("ransac", "neighborhood"):
+        msg = "Unknown fiducial linear model or point selection."
+        raise ValueError(msg)
+    if (
+        max_side < 64
+        or min_inliers < 3
+        or max_features < min_inliers
+        or refine_tiles < 1
+        or not 0 < ratio < 1
+        or not 0 < ransac_threshold < np.inf
+    ):
+        msg = "Invalid fiducial image size, feature count, match ratio, or RANSAC threshold."
+        raise ValueError(msg)
+    return _Settings(
+        detector, matcher, selection, model, ratio, ransac_threshold, min_inliers, max_features, refine_tiles
+    )
+
+
+def _prepare_reference(
+    reader: BaseReader, image: FiducialImage, settings: _Settings, max_side: int
+) -> tuple[_Grid, _Features, _Plane]:
+    grid = _Grid.from_reader(reader, image.spacing)
+    plane = _get_plane(reader, grid.spacing, image.channel, image.preprocessing, max_side)
+    features = _detect(plane, settings.detector, settings.max_features, np.zeros(2, dtype=int), plane.size)
+    if len(features.points) < settings.min_inliers:
+        msg = f"Reference image has only {len(features.points)} usable keypoints."
+        raise ValueError(msg)
+    fine = _get_plane(reader, grid.spacing, image.channel, image.preprocessing, max_side * 4)
+    return grid, features, fine
+
+
+@dataclass(frozen=True)
+class LandmarkFit:
+    """Transform fitted from landmark pairs, with per-pair residuals and an optional nonlinear warning.
+
+    ``errors`` holds the distance in moving pixels between each moving landmark and its mapped reference landmark.
+    ``warning`` explains why the nonlinear part was skipped or why it may be unreliable.
+    """
+
+    transform: FiducialTransform
+    errors: NDArray[np.float64]
+    warning: str | None = None
+
+
+def fit_landmarks(
+    reference: ArrayLike,
+    moving: ArrayLike,
+    *,
+    reference_size: tuple[int, int],
+    reference_spacing: tuple[float, float],
+    moving_size: tuple[int, int],
+    moving_spacing: tuple[float, float],
+    model: LinearModel = "affine",
+    nonlinear_model: NonlinearModel | None = None,
+) -> LandmarkFit:
+    """Fit a reference-to-moving transform from paired XY pixel landmarks, for example ones placed by hand.
+
+    Unlike :func:`register_fiducial`, every pair is used without outlier rejection or held-out checks. The linear
+    model needs at least 3 (affine) or 2 (similarity) pairs. TPS needs at least 3 pairs and B-spline at least 24;
+    with fewer, the linear transform is returned with a warning. Sizes are XY pixel counts and spacings XY
+    micrometers per pixel.
+    """
+    if model not in ("affine", "similarity") or nonlinear_model not in (None, "bspline", "tps"):
+        msg = "Unknown fiducial linear or nonlinear model."
+        raise ValueError(msg)
+    reference_px = np.asarray(reference, dtype=np.float64).reshape(-1, 2)
+    moving_px = np.asarray(moving, dtype=np.float64).reshape(-1, 2)
+    if len(reference_px) != len(moving_px):
+        msg = f"Landmarks must be paired, got {len(reference_px)} reference and {len(moving_px)} moving points."
+        raise ValueError(msg)
+    if not (np.isfinite(reference_px).all() and np.isfinite(moving_px).all()):
+        msg = "Landmark coordinates must be finite."
+        raise ValueError(msg)
+    ref_grid = _Grid(tuple(map(int, reference_size)), tuple(map(float, reference_spacing)))
+    mov_grid = _Grid(tuple(map(int, moving_size)), tuple(map(float, moving_spacing)))
+    ref_points = reference_px * ref_grid.spacing
+    mov_points = moving_px * mov_grid.spacing
+    matrix = _fit_linear(ref_points, mov_points, model)
+    transform = FiducialTransform(model, ref_grid, mov_grid, matrix)
+    warning = None
+    if nonlinear_model is not None:
+        minimum = 3 if nonlinear_model == "tps" else _MIN_SPLINE_LANDMARKS
+        if len(ref_points) < minimum:
+            warning = f"{nonlinear_model} needs at least {minimum} landmark pairs; using the linear fit only."
+        else:
+            extent = (np.asarray(ref_grid.size) - 1) * ref_grid.spacing
+            target = (mov_points - matrix[:, 2]) @ np.linalg.inv(matrix[:, :2]).T
+            try:
+                spline = _fit_controls(ref_points, target, extent, nonlinear_model)
+            except (ValueError, RuntimeError, np.linalg.LinAlgError) as error:
+                warning = f"{nonlinear_model} fitting failed: {error}"
+            else:
+                warning = _spline_problem(spline, extent)
+                if isinstance(spline, _ThinPlateSpline):
+                    transform = FiducialTransform(model, ref_grid, mov_grid, matrix, tps=spline)
+                    if len(spline.reference) < len(ref_points):
+                        warning = warning or f"TPS uses {len(spline.reference)} of {len(ref_points)} landmarks."
+                else:
+                    transform = FiducialTransform(model, ref_grid, mov_grid, matrix, spline)
+    errors = np.linalg.norm(transform.map_reference_points(reference_px) - moving_px, axis=1)
+    return LandmarkFit(transform, errors, warning)
+
+
+def detect_landmarks(
+    reference: FiducialImage | PathLike,
+    moving: FiducialImage | PathLike,
+    *,
+    detector: Detector = "sift",
+    matcher: Matcher = "ratio",
+    selection: Selection = "neighborhood",
+    model: LinearModel = "affine",
+    max_side: int = 2048,
+    max_features: int = 5000,
+    refine_tiles: int = 6,
+    ratio: float = 0.8,
+    ransac_threshold: float = 4.0,
+    min_inliers: int = 10,
+    max_landmarks: int = 100,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Detect and match natural landmarks between two images, for review and editing.
+
+    Runs the same detection, matching and selection as :func:`register_fiducial`. Returns paired reference and
+    moving XY pixel coordinates of the fine linear inliers, or of the coarse inliers when refinement finds too few.
+    At most ``max_landmarks`` pairs are kept, spread over the image.
+    """
+    if max_landmarks < 3:
+        msg = "Keep at least 3 landmarks."
+        raise ValueError(msg)
+    settings = _make_settings(
+        detector, matcher, selection, model, ratio, ransac_threshold, min_inliers, max_features, refine_tiles, max_side
+    )
+    reference = reference if isinstance(reference, FiducialImage) else FiducialImage(reference)
+    moving = moving if isinstance(moving, FiducialImage) else FiducialImage(moving)
+    reader = _open_reader(reference.path)
+    try:
+        ref_grid, ref_features, ref_fine = _prepare_reference(reader, reference, settings, max_side)
+    finally:
+        reader.close()
+    transform, (coarse, fine), _ = _register_pair(moving, ref_grid, ref_features, ref_fine, settings, max_side, None)
+    group = fine if fine.linear_inliers.sum() >= 3 else coarse
+    ref_points = group.reference[group.linear_inliers]
+    mov_points = group.moving[group.linear_inliers]
+    keep = _spread_controls(ref_points, max_landmarks)
+    return ref_points[keep] / transform.reference.spacing, mov_points[keep] / transform.moving.spacing
+
+
+_LANDMARK_COLUMNS = (
+    "stage",
+    "reference_x",
+    "reference_y",
+    "moving_x",
+    "moving_y",
+    "linear_inlier",
+    "spline_inlier",
+    "error_moving_px",
+)
+
+
+def save_landmarks(path: PathLike, reference: ArrayLike, moving: ArrayLike, errors: ArrayLike | None = None) -> Path:
+    """Save edited XY pixel landmark pairs in the landmarks CSV format, with stage ``manual``."""
+    path = Path(path)
+    reference_px = np.asarray(reference, dtype=np.float64).reshape(-1, 2)
+    moving_px = np.asarray(moving, dtype=np.float64).reshape(-1, 2)
+    if len(reference_px) != len(moving_px):
+        msg = "Landmarks must be paired."
+        raise ValueError(msg)
+    errors = np.full(len(reference_px), np.nan) if errors is None else np.asarray(errors, dtype=np.float64)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        temporary = Path(tmp) / path.name
+        with temporary.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(_LANDMARK_COLUMNS)
+            writer.writerows(
+                ("manual", *fixed, *source, 1, 0, error)
+                for fixed, source, error in zip(reference_px, moving_px, errors, strict=True)
+            )
+        temporary.replace(path)
+    return path
+
+
+def load_landmarks(path: PathLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Load XY pixel landmark pairs from a landmarks CSV.
+
+    Files written by :func:`save_landmarks` return every ``manual`` pair. Files written by
+    :func:`register_fiducial` return the fine linear inliers, or the coarse ones when there are fewer than three.
+    """
+    with Path(path).open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows or any(column not in rows[0] for column in _LANDMARK_COLUMNS[:5]):
+        msg = f"{path} is not a landmarks CSV."
+        raise ValueError(msg)
+    selected = [row for row in rows if row["stage"] == "manual"]
+    if not selected:
+        for stage in ("fine", "coarse"):
+            selected = [row for row in rows if row["stage"] == stage and row.get("linear_inlier") == "1"]
+            if len(selected) >= 3:
+                break
+    try:
+        reference = np.array([[row["reference_x"], row["reference_y"]] for row in selected], dtype=np.float64)
+        moving = np.array([[row["moving_x"], row["moving_y"]] for row in selected], dtype=np.float64)
+    except ValueError as error:
+        msg = f"Invalid landmark coordinates in {path}."
+        raise ValueError(msg) from error
+    return reference.reshape(-1, 2), moving.reshape(-1, 2)
 
 
 class _TiledTiffReader(TiffImageReader):
