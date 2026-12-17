@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import typing as ty
 from copy import deepcopy
 from pathlib import Path
@@ -26,19 +25,15 @@ if ty.TYPE_CHECKING:
 logger = logger.bind(src="Valis")
 
 HAS_VALIS = is_installed("image2image_valis")
-VALIS_ENV_VAR = "I2REG_ENABLE_VALIS"
 
 
 def is_valis_enabled() -> bool:
-    """Return True when Valis support was enabled by setting the I2REG_ENABLE_VALIS environment variable to 1.
-
-    Valis support is disabled by default while its known issues remain unfixed.
-    """
-    return os.environ.get(VALIS_ENV_VAR, "0") == "1"
+    """Return True when Valis support is available, i.e. the `image2image-valis` package is installed."""
+    return HAS_VALIS
 
 
 class ValisDisabledError(ImportError):
-    """Raised when Valis is used while disabled; an ImportError so callers that try each backend skip it."""
+    """Raised when Valis is used without `image2image-valis`; an ImportError, so callers trying each backend skip it."""
 
 
 class ValisReg(Workflow):
@@ -64,10 +59,13 @@ class ValisReg(Workflow):
         micro_registration_fraction: float = 0.125,
         feature_detector: str = "sensitive_vgg",
         feature_matcher: str = "RANSAC",
+        non_rigid_method: str = "deepflow",
         **_kwargs: ty.Any,
     ):
         if not is_valis_enabled():
-            raise ValisDisabledError(f"Valis support is disabled. Set {VALIS_ENV_VAR}=1 to enable it.")
+            raise ValisDisabledError(
+                "Valis support needs the 'image2image-valis' package. Install it with 'image2image-reg[valis]'."
+            )
         super().__init__(
             name=name,
             output_dir=output_dir,
@@ -85,8 +83,7 @@ class ValisReg(Workflow):
         self.micro_registration_fraction: float = micro_registration_fraction
         self.feature_detector: str = feature_detector
         self.feature_matcher: str = feature_matcher
-        if not HAS_VALIS:
-            logger.warning("image2image-valis is not installed. Please install it to use this functionality.")
+        self.non_rigid_method: str = non_rigid_method
 
     @property
     def is_registered(self) -> bool:
@@ -142,6 +139,7 @@ class ValisReg(Workflow):
         micro_registration_fraction: float = 0.125,
         feature_detector: str = "sensitive_vgg",
         feature_matcher: str = "RANSAC",
+        non_rigid_method: str = "deepflow",
     ) -> ValisReg:
         """Create Valis configuration from ElastixReg object."""
         valis = cls(
@@ -154,6 +152,7 @@ class ValisReg(Workflow):
             micro_registration_fraction=micro_registration_fraction,
             feature_detector=feature_detector,
             feature_matcher=feature_matcher,
+            non_rigid_method=non_rigid_method,
         )
         # add modalities
         for modality in obj.modalities.values():
@@ -191,6 +190,7 @@ class ValisReg(Workflow):
         self.merge_images = config["merge"]
         self.check_for_reflections = config["check_for_reflections"]
         self.non_rigid_registration = config["non_rigid_registration"]
+        self.non_rigid_method = config.get("non_rigid_method", "deepflow")
         self.micro_registration = config["micro_registration"]
         self.micro_registration_fraction = config["micro_registration_fraction"]
 
@@ -213,6 +213,7 @@ class ValisReg(Workflow):
         func(f"Feature matcher: {self.feature_matcher}")
         func(f"Check for reflections: {self.check_for_reflections}")
         func(f"Non-rigid registration: {self.non_rigid_registration}")
+        func(f"Non-rigid method: {self.non_rigid_method}")
         func(f"Micro registration: {self.micro_registration}")
         func(f"Micro registration fraction: {self.micro_registration_fraction}")
 
@@ -445,7 +446,7 @@ class ValisReg(Workflow):
         reference = self.reference_path
         logger.info(f"Reference image: {reference}")
         logger.info(f"Check for reflections: {self.check_for_reflections}")
-        logger.info(f"Non-rigid registration: {self.non_rigid_registration}")
+        logger.info(f"Non-rigid registration: {self.non_rigid_registration} ({self.non_rigid_method})")
         logger.info(f"Micro-registration: {self.micro_registration}; fraction: {self.micro_registration_fraction}")
 
         modality_by_path = {
@@ -468,6 +469,7 @@ class ValisReg(Workflow):
                     check_for_reflections=self.check_for_reflections,
                     non_rigid=self.non_rigid_registration,
                     slide_processors=processors,
+                    non_rigid_method=self.non_rigid_method,
                 )
                 with MeasureTimer() as timer:
                     project = register(readers, get_project_dir(self.project_dir), settings, name=self.name)
@@ -737,6 +739,7 @@ class ValisReg(Workflow):
             "reference": self.reference,
             "check_for_reflections": self.check_for_reflections,
             "non_rigid_registration": self.non_rigid_registration,
+            "non_rigid_method": self.non_rigid_method,
             "micro_registration": self.micro_registration,
             "micro_registration_fraction": self.micro_registration_fraction,
             "feature_detector": self.feature_detector,
@@ -809,6 +812,8 @@ def valis_init_configuration(
     non_rigid_reg: bool = False,
     micro_reg: bool = False,
     feature_detector: str = "sensitive_vgg",
+    feature_matcher: str = "RANSAC",
+    non_rigid_method: str = "deepflow",
 ):
     """Create Valis configuration."""
     from natsort import natsorted, ns
@@ -865,6 +870,8 @@ def valis_init_configuration(
         "micro_reg": micro_reg,
         "micro_reg_fraction": micro_reg_fraction,
         "feature_detector": feature_detector,
+        "feature_matcher": feature_matcher,
+        "non_rigid_method": non_rigid_method,
         "attachment_images": attachment_images,
         "attachment_shapes": attachment_shapes,
         "attachment_points": attachment_points,
@@ -892,6 +899,8 @@ def valis_registration(
     non_rigid: bool = False,
     micro_reg: bool = False,
     feature_detector: str = "sensitive_vgg",
+    feature_matcher: str = "RANSAC",
+    non_rigid_method: str = "deepflow",
     **kwargs: ty.Any,
 ) -> None:
     """Valis-based registration of a list of images (the `simple-valis` workflow).
@@ -964,10 +973,12 @@ def valis_registration(
                         processors[name] = processor
                 settings = build_settings(
                     feature_detector=feature_detector,
+                    feature_matcher=feature_matcher,
                     reference=get_slide_name(reference) if reference else None,
                     check_for_reflections=check_for_reflections,
                     non_rigid=non_rigid,
                     slide_processors=processors,
+                    non_rigid_method=non_rigid_method,
                 )
                 with MeasureTimer() as timer:
                     project = register(readers, get_project_dir(project_dir), settings, name=project_name)

@@ -187,6 +187,7 @@ def new_runner(
     micro_registration_fraction: float = 0.125,
     feature_detector: str = "sensitive_vgg",
     feature_matcher: str = "RANSAC",
+    non_rigid_method: str = "deepflow",
 ) -> None:
     """Create a new project."""
     from image2image_reg.workflows import ElastixReg, ValisReg
@@ -211,6 +212,7 @@ def new_runner(
             micro_registration_fraction=micro_registration_fraction,
             feature_detector=feature_detector,
             feature_matcher=feature_matcher,
+            non_rigid_method=non_rigid_method,
         )
     obj.save()
 

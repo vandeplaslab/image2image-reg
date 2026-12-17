@@ -37,6 +37,22 @@ certain tasks (such as export images) without having to re-run the registration 
 - Add better multi-processing support.
 - Add 3D module for elastiX registrations.
 
+## Valis registration
+
+Valis registration is provided by the `image2image-valis` package. The `valis` and `simple-valis` commands are only
+available when it is installed:
+
+```bash
+pip install "image2image-reg[valis]"        # BRISK/ORB/KAZE/... detectors, RANSAC/GMS matching, DeepFlow/elastix
+pip install "image2image-reg[valis-torch]"  # adds DISK/DeDoDe, LightGlue/SuperGlue and RAFT (needs torch)
+```
+
+- feature detectors (`-D`): `vgg`, `sensitive_vgg`, `very_sensitive_vgg`, `orb_vgg`, `brisk`, `orb`, `kaze`, `akaze`,
+  `daisy`, `latch`, `boost`, `disk`, `dedode`
+- feature matchers (`-M`): `ransac`, `gms`, `lightglue_disk`, `lightglue_dedode`, `superglue` (SuperGlue needs a clone
+  of SuperGluePretrainedNetwork set in `VALIS_SUPERGLUE_PATH`)
+- non-rigid methods (`--non_rigid_method`): `deepflow`, `elastix`, `raft`
+
 ## Getting started
 
 The library provides a command-line interface which can be invoked:

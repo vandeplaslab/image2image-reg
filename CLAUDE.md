@@ -8,11 +8,12 @@ Depended on by: image2image (imported, undeclared: image2image-io, ionglow)
 
 ## Key abstractions
 - `workflows/elastix.ElastixReg`, `workflows/valis.ValisReg` (base `workflows/_base.Workflow`)
-- Valis is disabled by default: `ValisReg` raises and the valis CLI commands are hidden unless `I2REG_ENABLE_VALIS=1`
+- Valis is backed by the `image2image-valis` package (`valis` extra): `ValisReg` raises and the valis CLI commands are
+  hidden when it is not installed; `valis/utilities.py` maps the image2image-reg options onto its `Settings`
 - `models/` — `Modality`, `Preprocessing`, `Export`, `BoundingBox` / `Polygon`
 - `elastix/registration.Registration` — parameter-model enum; `elastix/transform_sequence` (`Transform`, `TransformSequence`)
 - `preprocessing/` — `Preprocessor` steps and `workflow.Workflow`
-- `valis/` — feature detectors, `matcher.Matcher`, `slide_io.Image2ImageSlideReader`
+- `valis/` — option mapping (`utilities.py`) and transforms of images, points and shapes (`transform.py`)
 - `cli/` — elastix, valis, merge commands
 
 ## Do not re-explain

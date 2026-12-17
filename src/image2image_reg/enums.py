@@ -70,14 +70,19 @@ ValisPreprocessingMethod = ty.Literal[
     "StainFlattener",
     "Gray",
     "HEDeconvolution",
+    "JCDist",
+    "ColorDeconvolver",
     "NoProcessing",
     "HEPreprocessing",  # he
     "MaxIntensityProjection",  # mip
     "I2RegPreprocessor",  # i2r
 ]
+# feature detectors of `image2image_valis`; `disk` and `dedode` need the `torch` extra of image2image-valis
 ValisDetectorMethod = ty.Literal[
     # long-name
-    "vgg",
+    "vgg",  # BRISK + VGG
+    "sensitive_vgg",
+    "very_sensitive_vgg",
     "orb_vgg",
     "boost",
     "latch",
@@ -86,15 +91,16 @@ ValisDetectorMethod = ty.Literal[
     "akaze",
     "brisk",
     "orb",
-    "skcensure",
-    "skdaisy",
-    # "super_point",
-    "sensitive_vgg",
-    "very_sensitive_vgg",
+    "disk",
+    "dedode",
     # short-name
     "svgg",
     "vsvgg",
 ]
-ValisMatcherMethod = ty.Literal["ransac", "gms"]  # , "super_point", "super_glue"]
+# `ransac` and `gms` filter descriptor matches; the others re-match aligned pairs (`lightglue_*` need the `torch` extra
+# of image2image-valis, `superglue` a user-supplied copy of SuperGluePretrainedNetwork)
+ValisMatcherMethod = ty.Literal["ransac", "gms", "lightglue_disk", "lightglue_dedode", "superglue"]
+# non-rigid methods of `image2image_valis`; `raft` needs the `torch` extra of image2image-valis
+ValisNonRigidMethod = ty.Literal["deepflow", "elastix", "raft"]
 ValisInterpolation = ty.Literal["linear", "bicubic"]
 ValisCrop = ty.Literal[True, False, "overlap", "reference"]

@@ -101,6 +101,7 @@ class ValisRegConfig(ty.TypedDict):
     reference: str | None
     check_for_reflections: bool
     non_rigid_registration: bool
+    non_rigid_method: str
     micro_registration: bool
     micro_registration_fraction: float
     feature_detector: str

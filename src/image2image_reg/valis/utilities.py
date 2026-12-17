@@ -67,9 +67,20 @@ _PROCESSORS: dict[str, tuple[str, dict[str, ty.Any]]] = {
     "stainflattener": ("stain_flattener", {}),
     "gray": ("gray", {}),
     "hedeconvolution": ("he_deconvolution", {}),
+    "jcdist": ("jc_dist", {}),
+    "colordeconvolver": ("color_deconvolver", {}),
     "maxintensityprojection": ("max_intensity_projection", {}),
     "mip": ("max_intensity_projection", {}),
 }
+# image2image-reg feature matcher -> `image2image_valis` matcher that re-matches aligned pairs
+_MATCHERS = ("lightglue_disk", "lightglue_dedode", "superglue")
+# extractors that `image2image_valis` cannot use in a descriptor matcher
+_TORCH_EXTRACTORS = ("disk", "dedode")
+# non-rigid methods of `image2image_valis`
+NON_RIGID_METHODS = ("deepflow", "elastix", "raft")
+# detectors, matchers and non-rigid methods that need the `torch` extra of image2image-valis
+TORCH_OPTIONS = frozenset({"disk", "dedode", "lightglue_disk", "lightglue_dedode", "superglue", "raft"})
+
 # pre-processing methods without an equivalent in `image2image_valis` -> closest processor
 _REMAPPED_PROCESSORS: dict[str, tuple[str, dict[str, ty.Any]]] = {
     "hepreprocessing": ("luminosity", {}),
@@ -123,10 +134,24 @@ def i2reg_processor(image: np.ndarray, is_rgb: bool = False, **preprocessing: ty
     return np.asarray(out, dtype=np.uint8)
 
 
+def has_torch() -> bool:
+    """Return True when the optional torch dependencies of image2image-valis (torch and kornia) are installed."""
+    from koyo.system import is_installed
+
+    return is_installed("torch") and is_installed("kornia")
+
+
+def available_options(options: ty.Iterable[str]) -> list[str]:
+    """Return the detectors, matchers or non-rigid methods in `options` that can run in this environment."""
+    torch = has_torch()
+    return [option for option in options if torch or option.lower() not in TORCH_OPTIONS]
+
+
 def get_feature_detector_str(feature_detector: str) -> str:
     """Return the canonical (upstream VALIS) class name of a feature detector name or alias."""
     available = {
         "vgg": "VggFD",
+        "brisk_vgg": "VggFD",
         "orb_vgg": "OrbVggFD",
         "boost": "BoostFD",
         "latch": "LatchFD",
@@ -171,26 +196,56 @@ def get_extractor(feature_detector: str) -> tuple[str, dict[str, ty.Any]]:
     return extractor, dict(params)
 
 
-def get_matcher(feature_matcher: str) -> str | None:
-    """Return the `image2image_valis` matcher for a feature matcher name (None means descriptor matching).
+def get_matcher(
+    feature_matcher: str,
+    extractor: str = "brisk_vgg",
+    extractor_params: dict[str, ty.Any] | None = None,
+) -> tuple[str | None, dict[str, ty.Any]]:
+    """Return the `image2image_valis` matcher and its parameters for a feature matcher name.
 
-    image2image-valis always filters descriptor matches with USAC MAGSAC (a RANSAC variant), so `RANSAC` and `GMS` both
-    use it; `super_glue` is replaced by LightGlue with DISK features and `super_point` by descriptor matching.
+    Parameters
+    ----------
+    feature_matcher : str
+        `RANSAC` (descriptor matches filtered with USAC MAGSAC, the default of image2image-valis), `GMS` (descriptor
+        matches filtered with Grid-based Motion Statistics), `lightglue_disk`, `lightglue_dedode` or `superglue`.
+        The upstream names `super_glue` and `super_point` are accepted for older projects.
+    extractor : str
+        `image2image_valis` feature extractor; GMS re-matches the images with it.
+    extractor_params : dict | None
+        Parameters of the extractor.
+
+    Returns
+    -------
+    tuple[str | None, dict]
+        Matcher name (None means the descriptor matches found during ordering are used) and its parameters.
     """
     key = feature_matcher.lower()
     if key == "ransac":
-        logger.info("Feature matches are filtered with USAC MAGSAC, the RANSAC variant used by image2image-valis.")
-        return None
+        return None, {}
     if key == "gms":
-        logger.warning("GMS match filtering is not available in image2image-valis; using USAC MAGSAC instead.")
-        return None
+        if extractor in _TORCH_EXTRACTORS:
+            logger.warning(f"GMS filtering needs a descriptor-based feature detector, not '{extractor}'; using RANSAC.")
+            return None, {}
+        params: dict[str, ty.Any] = {"filter_method": "GMS", "cross_check": False}
+        if extractor_params:
+            params["extractor_params"] = dict(extractor_params)
+        return extractor, params
     if key == "super_glue":
-        logger.warning("SuperGlue is not available in image2image-valis; using LightGlue with DISK features instead.")
-        return "lightglue_disk"
+        key = "superglue"
+    if key in _MATCHERS:
+        return key, {}
     if key == "super_point":
         logger.warning("SuperPoint matching is not available in image2image-valis; using descriptor matching instead.")
-        return None
-    raise ValueError(f"Feature matcher {feature_matcher} not found. Please one of use: ['ransac', 'gms']")
+        return None, {}
+    raise ValueError(f"Feature matcher {feature_matcher} not found. Please use one of: ['ransac', 'gms', *{_MATCHERS}]")
+
+
+def get_non_rigid_method(non_rigid_method: str | None) -> str:
+    """Return the `image2image_valis` non-rigid method for a name (None means DeepFlow, the default)."""
+    method = (non_rigid_method or "deepflow").lower()
+    if method not in NON_RIGID_METHODS:
+        raise ValueError(f"Non-rigid method '{non_rigid_method}' not found. Please use one of: {NON_RIGID_METHODS}")
+    return method
 
 
 def get_processor(
@@ -278,6 +333,7 @@ def build_settings(
     non_rigid: bool = False,
     slide_processors: dict[str, tuple[str, dict[str, ty.Any]]] | None = None,
     crop: bool | str | None = None,
+    non_rigid_method: str = "deepflow",
 ) -> Settings:
     """Create `image2image_valis` registration settings from the image2image-reg configuration.
 
@@ -286,18 +342,20 @@ def build_settings(
     feature_detector : str
         Feature detector name or alias (see `get_feature_detector_str`).
     feature_matcher : str
-        Feature matcher name (`RANSAC`, `GMS`, `super_point` or `super_glue`).
+        Feature matcher name (see `get_matcher`).
     reference : str | None
         Slide name of the reference image. When set, every image is aligned directly to it.
     check_for_reflections : bool
         Check whether images are mirrored.
     non_rigid : bool
-        Run non-rigid (DeepFlow) registration after the rigid one.
+        Run non-rigid registration after the rigid one.
     slide_processors : dict[str, tuple[str, dict]] | None
         Processor name and parameters by slide name, as returned by `get_processor`.
     crop : bool | str | None
         Crop of the registered images. None crops to the reference when one is set and keeps the whole canvas
         otherwise.
+    non_rigid_method : str
+        Non-rigid method (`deepflow`, `elastix` or `raft`), used when `non_rigid` is True.
 
     Returns
     -------
@@ -308,17 +366,19 @@ def build_settings(
     from image2image_valis.project import ProcessorSpec, Settings
 
     extractor, extractor_params = get_extractor(feature_detector)
+    matcher, matcher_params = get_matcher(feature_matcher, extractor, extractor_params)
     if crop is None:
         crop = "reference" if reference else "all"
     return Settings(
         extractor=extractor,
         extractor_params=extractor_params,
-        matcher=get_matcher(feature_matcher),
+        matcher=matcher,
+        matcher_params=matcher_params,
         ordered=True,
         reference=reference,
         align_to_reference=reference is not None,
         check_reflections=bool(check_for_reflections),  # `simple-valis init` stores None when -R is not given
-        non_rigid="deepflow" if non_rigid else None,
+        non_rigid=get_non_rigid_method(non_rigid_method) if non_rigid else None,
         slide_processors={
             name: ProcessorSpec(name=processor, params=params)
             for name, (processor, params) in (slide_processors or {}).items()

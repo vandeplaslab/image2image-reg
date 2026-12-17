@@ -55,6 +55,7 @@ from image2image_reg.enums import (
     PreprocessingOptions,
     ValisDetectorMethod,
     ValisMatcherMethod,
+    ValisNonRigidMethod,
     ValisPreprocessingMethod,
     WriterMode,
 )
@@ -99,6 +100,13 @@ if is_installed("image2image_valis"):
         show_default=True,
     )
     @click.option(
+        "--non_rigid_method",
+        help="Non-rigid registration method ('raft' needs the torch extra of image2image-valis).",
+        type=click.Choice(ty.get_args(ValisNonRigidMethod), case_sensitive=False),
+        default="deepflow",
+        show_default=True,
+    )
+    @click.option(
         "--non_rigid/--no_non_rigid",
         help="Perform non-rigid registration (required by micro registration).",
         is_flag=True,
@@ -122,7 +130,8 @@ if is_installed("image2image_valis"):
     @click.option(
         "-M",
         "--match",
-        help="Feature matching method.",
+        help="Feature matching method ('lightglue_*' need the torch extra of image2image-valis, 'superglue' a"
+        " clone of SuperGluePretrainedNetwork set in VALIS_SUPERGLUE_PATH).",
         type=click.Choice(ty.get_args(ValisMatcherMethod), case_sensitive=False),
         default="RANSAC",
         show_default=True,
@@ -132,7 +141,7 @@ if is_installed("image2image_valis"):
     @click.option(
         "-D",
         "--detect",
-        help="Feature detection method.",
+        help="Feature detection method ('disk' and 'dedode' need the torch extra of image2image-valis).",
         type=click.Choice(ty.get_args(ValisDetectorMethod), case_sensitive=False),
         default="sensitive_vgg",
         show_default=True,
@@ -165,6 +174,7 @@ if is_installed("image2image_valis"):
         match: str,
         reflect: bool,
         non_rigid: bool,
+        non_rigid_method: str,
         micro: bool,
         fraction: float,
     ) -> None:
@@ -181,6 +191,7 @@ if is_installed("image2image_valis"):
             feature_matcher=match,
             check_for_reflections=reflect,
             non_rigid_registration=non_rigid,
+            non_rigid_method=non_rigid_method,
             micro_registration=micro,
             micro_registration_fraction=fraction,
         )

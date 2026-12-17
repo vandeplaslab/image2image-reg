@@ -61,14 +61,60 @@ def test_get_extractor_unknown_raises() -> None:
 
 
 def test_get_matcher(warnings_log: list[str]) -> None:
-    assert get_matcher("RANSAC") is None
+    assert get_matcher("RANSAC") == (None, {})
+    assert get_matcher("GMS") == ("brisk_vgg", {"filter_method": "GMS", "cross_check": False})
+    params = {"detector_params_override": {"thresh": 5}}
+    assert get_matcher("gms", "brisk_vgg", params)[1]["extractor_params"] == params
+    assert get_matcher("lightglue_disk") == ("lightglue_disk", {})
+    assert get_matcher("LIGHTGLUE_DEDODE") == ("lightglue_dedode", {})
+    assert get_matcher("superglue") == ("superglue", {})
+    assert get_matcher("super_glue") == ("superglue", {})
     assert not warnings_log
-    assert get_matcher("GMS") is None
-    assert get_matcher("super_point") is None
-    assert get_matcher("super_glue") == "lightglue_disk"
-    assert len(warnings_log) == 3
+    assert get_matcher("super_point") == (None, {})
+    assert get_matcher("gms", "disk") == (None, {})
+    assert len(warnings_log) == 2
     with pytest.raises(ValueError, match="not found"):
         get_matcher("flann")
+
+
+def test_get_non_rigid_method() -> None:
+    from image2image_reg.valis.utilities import get_non_rigid_method
+
+    assert get_non_rigid_method(None) == "deepflow"
+    assert get_non_rigid_method("RAFT") == "raft"
+    assert get_non_rigid_method("elastix") == "elastix"
+    with pytest.raises(ValueError, match="not found"):
+        get_non_rigid_method("bspline")
+
+
+def test_options_match_image2image_valis() -> None:
+    """Every detector, matcher, non-rigid method and processor of image2image-reg exists in image2image-valis."""
+    pytest.importorskip("image2image_valis")
+    from image2image_valis.features import available_extractors, available_matchers
+    from image2image_valis.nonrigid import available_estimators
+    from image2image_valis.preprocessing import available_processors
+
+    from image2image_reg.enums import ValisDetectorMethod, ValisMatcherMethod, ValisNonRigidMethod
+    from image2image_reg.valis.utilities import _PROCESSORS, _REMAPPED_PROCESSORS, get_non_rigid_method
+
+    extractors = {get_extractor(detector)[0] for detector in ty.get_args(ValisDetectorMethod)}
+    assert extractors == set(available_extractors())
+    for matcher in ty.get_args(ValisMatcherMethod):
+        name = get_matcher(matcher)[0]
+        assert name is None or name in available_matchers()
+    assert {get_non_rigid_method(method) for method in ty.get_args(ValisNonRigidMethod)} == set(available_estimators())
+    processors = {name for name, _ in [*_PROCESSORS.values(), *_REMAPPED_PROCESSORS.values()]}
+    assert processors == set(available_processors()) - {"i2reg"}  # `i2reg` is registered by image2image-reg
+
+
+def test_available_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    from image2image_reg.valis import utilities
+
+    options = ["vgg", "disk", "lightglue_disk", "deepflow", "raft", "superglue"]
+    monkeypatch.setattr(utilities, "has_torch", lambda: False)
+    assert utilities.available_options(options) == ["vgg", "deepflow"]
+    monkeypatch.setattr(utilities, "has_torch", lambda: True)
+    assert utilities.available_options(options) == options
 
 
 def test_get_processor_default_and_auto() -> None:
@@ -156,25 +202,29 @@ def test_build_settings() -> None:
 
     settings = build_settings(
         feature_detector="svgg",
-        feature_matcher="super_glue",
+        feature_matcher="lightglue_disk",
         reference="ref",
         check_for_reflections=True,
         non_rigid=True,
         slide_processors={"a": ("od", {}), "b": ("i2reg", {"is_rgb": False})},
+        non_rigid_method="raft",
     )
     assert settings.extractor == "brisk_vgg"
     assert settings.extractor_params == {"detector_params_override": {"thresh": 5}}
     assert settings.matcher == "lightglue_disk"
+    assert settings.matcher_params == {}
     assert settings.reference == "ref"
     assert settings.align_to_reference
     assert settings.ordered
     assert settings.check_reflections
-    assert settings.non_rigid == "deepflow"
+    assert settings.non_rigid == "raft"
     assert settings.crop == "reference"
     assert settings.slide_processors["a"].name == "od"
     assert settings.slide_processors["b"].params == {"is_rgb": False}
 
-    settings = build_settings(feature_detector="orb")
+    settings = build_settings(feature_detector="orb", feature_matcher="gms", non_rigid_method="elastix")
+    assert settings.matcher == "orb"
+    assert settings.matcher_params == {"filter_method": "GMS", "cross_check": False}
     assert settings.reference is None
     assert not settings.align_to_reference
     assert settings.non_rigid is None
@@ -250,9 +300,8 @@ def test_valis_reg_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     from image2image_valis.io import write_ome_tiff
 
     from image2image_reg.valis.transform import transform_attached_points, transform_xy
-    from image2image_reg.workflows.valis import VALIS_ENV_VAR, ValisReg
+    from image2image_reg.workflows.valis import ValisReg
 
-    monkeypatch.setenv(VALIS_ENV_VAR, "1")
     base = _tissue()
     paths = []
     for i in range(2):
@@ -418,9 +467,7 @@ def test_valis_pixel_convention_exact_shift(tmp_path: Path, monkeypatch: pytest.
     import cv2
 
     from image2image_reg.valis.transform import transform_xy
-    from image2image_reg.workflows.valis import VALIS_ENV_VAR
 
-    monkeypatch.setenv(VALIS_ENV_VAR, "1")
     dx, dy = SHIFT
     big = _blob_tissue()
     fixed, moving = _crop(big), _crop(big, dx, dy)
@@ -496,9 +543,7 @@ def test_valis_pixel_convention_scaled(tmp_path: Path, monkeypatch: pytest.Monke
     import cv2
 
     from image2image_reg.valis.transform import transform_xy
-    from image2image_reg.workflows.valis import VALIS_ENV_VAR
 
-    monkeypatch.setenv(VALIS_ENV_VAR, "1")
     dx, dy = SHIFT
     big = _blob_tissue()
     fixed = _crop(big)
@@ -593,9 +638,7 @@ def test_valis_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from image2image_io.readers import get_simple_reader
 
     from image2image_reg.cli.valis import valis
-    from image2image_reg.workflows.valis import VALIS_ENV_VAR
 
-    monkeypatch.setenv(VALIS_ENV_VAR, "1")
     monkeypatch.chdir(tmp_path)
     slides = tmp_path / "slides"
     slides.mkdir()
@@ -607,7 +650,10 @@ def test_valis_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     runner = CliRunner()
     commands = [
-        ["new", "-o", str(tmp_path), "-n", "cli", "-D", "orb", "--no_reflect", "--non_rigid"],
+        [
+            *["new", "-o", str(tmp_path), "-n", "cli", "-D", "orb", "-M", "gms"],
+            *["--no_reflect", "--non_rigid", "--non_rigid_method", "elastix"],
+        ],
         ["add-image", "-p", str(project), "-n", "round_0", "-i", "slides/round_0.ome.tiff", "-M", "auto", "-R"],
         ["add-image", "-p", str(project), "-n", "round_1", "-i", str(p1), "-M", "auto"],
         ["attach-image", "-p", str(project), "-a", "round_1", "-n", "copy", "-i", str(copy)],
@@ -619,7 +665,10 @@ def test_valis_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         result = runner.invoke(valis, args, catch_exceptions=False)
         assert result.exit_code == 0, (args, result.output)
         if args[0] == "new":
-            assert '"non_rigid_registration": true' in (project / "valis.config.json").read_text()
+            config = (project / "valis.config.json").read_text()
+            assert '"non_rigid_registration": true' in config
+            assert '"non_rigid_method": "elastix"' in config
+            assert '"feature_matcher": "GMS"' in config
         if args[0] == "add-image" and "-R" in args:
             assert '"reference": "round_0"' in (project / "valis.config.json").read_text()
 
@@ -690,9 +739,7 @@ def test_valis_apply_uses_the_frame_of_the_export(tmp_path: Path, monkeypatch: p
     """Without a reference the export keeps the whole canvas; `valis apply` must write into the same frame."""
     pytest.importorskip("image2image_valis")
     from image2image_reg.workflows.transform import transform_valis
-    from image2image_reg.workflows.valis import VALIS_ENV_VAR
 
-    monkeypatch.setenv(VALIS_ENV_VAR, "1")
     big = _blob_tissue()
     obj, paths = _review_project(tmp_path, [_crop(big), _crop(big, 9, -6), _crop(big, -12, 10)], reference=None)
     obj.register()
@@ -708,9 +755,8 @@ def test_valis_export_after_images_were_moved(tmp_path: Path, monkeypatch: pytes
     import json
     import shutil
 
-    from image2image_reg.workflows.valis import VALIS_ENV_VAR, ValisReg
+    from image2image_reg.workflows.valis import ValisReg
 
-    monkeypatch.setenv(VALIS_ENV_VAR, "1")
     big = _blob_tissue()
     obj, _ = _review_project(tmp_path, [_crop(big), _crop(big, 9, -6)], reference="s0")
     obj.register()
@@ -729,9 +775,7 @@ def test_valis_merge_of_mixed_data_types_keeps_the_images(
 ) -> None:
     """A merge that cannot be written (uint16 + uint8) must not remove its images from the export."""
     pytest.importorskip("image2image_valis")
-    from image2image_reg.workflows.valis import VALIS_ENV_VAR
 
-    monkeypatch.setenv(VALIS_ENV_VAR, "1")
     big = _blob_tissue()
     obj, _ = _review_project(tmp_path, [_crop(big), (_crop(big, 9, -6) // 257).astype(np.uint8)], reference="s0")
     obj.add_merge_modalities("both", ["s0", "s1"])
@@ -771,9 +815,8 @@ def test_valis_registration_keeps_the_modality_pixel_size(tmp_path: Path, monkey
     pytest.importorskip("image2image_valis")
     import tifffile
 
-    from image2image_reg.workflows.valis import VALIS_ENV_VAR, ValisReg
+    from image2image_reg.workflows.valis import ValisReg
 
-    monkeypatch.setenv(VALIS_ENV_VAR, "1")
     big = _blob_tissue()
     obj = ValisReg(name="plain", output_dir=tmp_path, micro_registration=False, non_rigid_registration=False)
     for i, image in enumerate([_crop(big), _crop(big, 9, -6)]):
