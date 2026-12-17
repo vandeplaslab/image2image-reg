@@ -398,7 +398,7 @@ class ValisReg(Workflow):
 
     def _mergeable_groups(self) -> dict[str, list[str]]:
         """Return the merge groups that can be written: registered image modalities sharing one data type."""
-        from image2image_valis.io import get_reader
+        from image2image_reg.valis.utilities import open_modality_reader
 
         registered = set(self.get_image_modalities(with_attachment=False))
         groups: dict[str, list[str]] = {}
@@ -412,7 +412,7 @@ class ValisReg(Workflow):
                 continue
             dtypes = set()
             for name in names:
-                reader = get_reader(self.modalities[name].path)
+                reader = open_modality_reader(self.modalities[name])
                 dtypes.add(str(reader.dtype))
                 reader.close()
             if len(dtypes) > 1:
@@ -428,12 +428,12 @@ class ValisReg(Workflow):
             get_processor,
             get_project_dir,
             get_slide_name,
+            open_modality_reader,
             require_image2image_valis,
             run_micro_registration,
         )
 
         require_image2image_valis()
-        from image2image_valis.io import get_reader
         from image2image_valis.pipeline import register, write_qc
 
         if self.registrar is not None:
@@ -452,7 +452,7 @@ class ValisReg(Workflow):
             Path(self.modalities[name].path).resolve(): self.modalities[name]
             for name in self.get_image_modalities(with_attachment=False)
         }
-        readers = [get_reader(path) for path in filelist]
+        readers = [open_modality_reader(modality_by_path[Path(path).resolve()]) for path in filelist]
         with MeasureTimer() as main_timer:
             try:
                 processors = {}

@@ -17,7 +17,7 @@ from image2image_reg.fiducial import _fit_spline
 from image2image_reg.workflows.fiducial import FiducialImage, FiducialTransform, _Grid, register_fiducial
 
 if TYPE_CHECKING:
-    from image2image_reg.fiducial import Detector, LinearModel, Matcher, Selection
+    from image2image_reg.fiducial import Detector, LinearModel, Matcher, NonlinearModel, Selection
 
 
 def _pyramid(path: Path, image: np.ndarray) -> None:
@@ -100,7 +100,7 @@ def test_fiducial_batch(
             str(results[1].transform),
             "--output",
             str(second),
-            "--tile-size",
+            "--tile_size",
             "64",
         ],
     )
@@ -108,7 +108,10 @@ def test_fiducial_batch(
     np.testing.assert_array_equal(tifffile.imread(second), exported)
 
 
-def test_fiducial_bspline_improves_held_out_error_and_roundtrips(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model", ["bspline", "tps"])
+def test_fiducial_spline_improves_held_out_error_and_roundtrips(tmp_path: Path, model: NonlinearModel) -> None:
+    from image2image_reg.fiducial import _ThinPlateSpline
+
     rng = np.random.default_rng(16)
     extent = np.array([400.0, 330.0])
     affine = np.array([[1.1, 0.03, 30.0], [-0.05, 0.96, -8.0]])
@@ -119,19 +122,66 @@ def test_fiducial_bspline_improves_held_out_error_and_roundtrips(tmp_path: Path)
         return (points + displacement) @ affine[:, :2].T + affine[:, 2]
 
     points = rng.uniform([0, 0], extent, size=(240, 2))
-    spline, reason = _fit_spline(points, deform(points), affine, extent)
+    spline, reason = _fit_spline(points, deform(points), affine, extent, model)
     assert spline is not None, reason
     grid = _Grid((401, 331), (1.0, 1.0))
-    transform = FiducialTransform("affine", grid, grid, affine, spline)
+    if isinstance(spline, _ThinPlateSpline):
+        assert model == "tps"
+        assert len(spline.reference) == 128
+        transform = FiducialTransform("affine", grid, grid, affine, tps=spline)
+    else:
+        assert model == "bspline"
+        transform = FiducialTransform("affine", grid, grid, affine, spline)
     control = FiducialTransform("affine", grid, grid, affine)
     unseen = rng.uniform([10, 10], extent - 10, size=(100, 2))
     restored = FiducialTransform.load(transform.save(tmp_path / "nonlinear.json"))
     fitted = restored.map_reference_points(unseen)
     np.testing.assert_allclose(fitted, transform.map_reference_points(unseen))
-    np.testing.assert_allclose(fitted, [restored.as_sitk().TransformPoint(p) for p in unseen])
+    if model == "bspline":
+        np.testing.assert_allclose(fitted, [restored.as_sitk().TransformPoint(p) for p in unseen])
+    else:
+        with pytest.raises(ValueError, match="SimpleITK equivalent"):
+            restored.as_sitk()
     baseline = np.linalg.norm(control.map_reference_points(unseen) - deform(unseen), axis=1)
     corrected = np.linalg.norm(fitted - deform(unseen), axis=1)
     assert np.percentile(corrected, 95) < np.percentile(baseline, 95) / 4
+
+
+def test_tps_export_uses_saved_map_across_tiles(tmp_path: Path) -> None:
+    from image2image_reg.fiducial import _ThinPlateSpline
+
+    grid = _Grid((67, 55), (0.25, 0.6))
+    points = np.array([[0, 0], [15, 0], [0, 30], [15, 30], [7, 15]], dtype=float)
+    displacement = np.array([[0, 0], [0.3, 0.5], [0.1, 0.2], [0, 0.1], [1.0, -0.5]])
+    tps = _ThinPlateSpline(points, displacement, 30, 0.001)
+    transform = FiducialTransform("affine", grid, grid, np.eye(2, 3), tps=tps)
+    transform_file = transform.save(tmp_path / "tps.transform.json")
+    yy, xx = np.mgrid[:55, :67]
+    moving = tmp_path / "source.ome.tif"
+    tifffile.imwrite(moving, (xx + yy * 2).astype(np.float32), ome=True, tile=(16, 16))
+
+    output = tmp_path / "registered.ome.tif"
+    result = CliRunner().invoke(
+        cli,
+        [
+            "fiducial",
+            "apply",
+            str(moving),
+            "--transform",
+            str(transform_file),
+            "--output",
+            str(output),
+            "--tile_size",
+            "16",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    alternate = transform.export(moving, tmp_path / "alternate.ome.tif", tile_size=64)
+    image = tifffile.imread(output)
+    np.testing.assert_allclose(image, tifffile.imread(alternate), atol=1e-5)
+    mapped = transform.map_reference_points(np.column_stack((xx.ravel(), yy.ravel()))).reshape(55, 67, 2)
+    expected = mapped[..., 0] + mapped[..., 1] * 2
+    np.testing.assert_allclose(image[3:-3, 5:-5], expected[3:-3, 5:-5], atol=1e-5)
 
 
 def test_fiducial_export_preserves_rgb_extra_sample_and_reference_spacing(tmp_path: Path) -> None:

@@ -81,7 +81,7 @@ Register each moving image directly to a common 2D reference. Use pyramidal TIFF
 coarse registration reads an existing pyramid level and fine registration reads only selected windows.
 
 ```bash
-i2reg fiducial register --reference fixed.ome.tif --output-dir registration \
+i2reg fiducial register --reference fixed.ome.tif --output_dir registration \
   --nonlinear --export slide-a.ome.tif slide-b.ome.tif
 
 i2reg fiducial apply --transform registration/001-slide-a.ome.transform.json \
@@ -94,8 +94,8 @@ For fluorescence against H&E, use the DAPI channel by name or zero-based index a
 preprocessing on the H&E image.
 
 ```bash
-i2reg fiducial register --reference fluorescence.ome.tif --reference-channel DAPI \
-  --moving-preprocessing hematoxylin -o registration brightfield.ome.tif
+i2reg fiducial register --reference fluorescence.ome.tif --reference_channel DAPI \
+  --moving_preprocessing hematoxylin -o registration brightfield.ome.tif
 ```
 
 The Python API is `register_fiducial` in `image2image_reg.workflows.fiducial`. Pass a path or a
@@ -103,8 +103,10 @@ The Python API is `register_fiducial` in `image2image_reg.workflows.fiducial`. P
 The transform maps reference XY pixels to moving XY pixels for resampling. Use `FiducialTransform.load`
 and `map_reference_points` to reuse it from Python. Export writes a full-resolution tiled OME-TIFF on the
 reference grid. Per-image landmark CSVs give matching stages, inliers and errors in moving pixels. The
-batch report records failures and any reason a requested B-spline was declined. The affine remains
-available in every successful transform.
+batch report records failures and any reason a requested nonlinear fit was declined. The affine remains
+available in every successful transform. Use `--nonlinear` for B-spline or `--nonlinear_model tps` for a
+smoothed thin-plate spline. In Python, set `nonlinear_model="tps"`. TPS uses up to 128 spatially spread
+control points and evaluates the warp one export tile at a time.
 
 The [public Xenium validation pair](https://www.10xgenomics.com/analysis-guides/he-to-xenium-dapi-image-registration-with-fiji)
 can be evaluated with `benchmarks/fiducial_xenium.py`. Download the full-size `morphology_mip.ome.3.invert.tif`

@@ -26,6 +26,7 @@ from image2image_reg.fiducial import (
     Detector,
     LinearModel,
     Matcher,
+    NonlinearModel,
     Preprocessing,
     Selection,
     _as_affine,
@@ -41,6 +42,7 @@ from image2image_reg.fiducial import (
     _ransac,
     _refine,
     _Settings,
+    _ThinPlateSpline,
 )
 
 if TYPE_CHECKING:
@@ -99,16 +101,20 @@ class _Grid:
 
 @dataclass(frozen=True)
 class FiducialTransform:
-    """Reference-to-moving sample map with native XY pixel grids and a physical-space affine and optional B-spline."""
+    """Reference-to-moving sample map with native XY grids and an optional nonlinear correction."""
 
     model: LinearModel
     reference: _Grid
     moving: _Grid
     affine: NDArray[np.float64]
     spline: sitk.BSplineTransform | None = None
+    tps: _ThinPlateSpline | None = None
 
     def as_sitk(self) -> sitk.Transform:
-        """Return the physical-coordinate output-to-input transform for image resampling."""
+        """Return the affine or B-spline as a SimpleITK transform. TPS uses tile resampling via export."""
+        if self.tps is not None:
+            msg = "Thin-plate splines have no direct SimpleITK equivalent. Use map_reference_points or export."
+            raise ValueError(msg)
         affine = _as_affine(self.affine)
         if self.spline is None:
             return affine
@@ -120,10 +126,14 @@ class FiducialTransform:
         if pixels.ndim != 2 or pixels.shape[1] != 2 or not np.isfinite(pixels).all():
             msg = "Expected a finite (N, 2) array of reference XY points."
             raise ValueError(msg)
-        physical = pixels * self.reference.spacing
+        return self._map_physical(pixels * self.reference.spacing) / self.moving.spacing
+
+    def _map_physical(self, physical: NDArray) -> NDArray:
         if self.spline is not None:
             physical = _map_points(self.spline, physical)
-        return _predict(self.affine, physical) / self.moving.spacing
+        elif self.tps is not None:
+            physical = self.tps.map_points(physical)
+        return _predict(self.affine, physical)
 
     def save(self, path: PathLike) -> Path:
         """Save the fitted transform and both native grids as a versioned JSON file."""
@@ -131,19 +141,25 @@ class FiducialTransform:
         spline = None
         if self.spline is not None:
             spline = {"fixed_parameters": self.spline.GetFixedParameters(), "parameters": self.spline.GetParameters()}
-        _write_json(
-            path,
-            {
-                "version": 1,
-                "direction": "reference_to_moving",
-                "units": "micrometer",
-                "model": self.model,
-                "reference": asdict(self.reference),
-                "moving": asdict(self.moving),
-                "affine": self.affine.tolist(),
-                "spline": spline,
-            },
-        )
+        data = {
+            "version": 1,
+            "direction": "reference_to_moving",
+            "units": "micrometer",
+            "model": self.model,
+            "reference": asdict(self.reference),
+            "moving": asdict(self.moving),
+            "affine": self.affine.tolist(),
+            "spline": spline,
+        }
+        if self.tps is not None:
+            data["version"] = 2
+            data["tps"] = {
+                "reference": self.tps.reference.tolist(),
+                "displacement": self.tps.displacement.tolist(),
+                "scale": self.tps.scale,
+                "smoothing": self.tps.smoothing,
+            }
+        _write_json(path, data)
         return path
 
     @classmethod
@@ -152,7 +168,7 @@ class FiducialTransform:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if (
             not isinstance(data, dict)
-            or data.get("version") != 1
+            or data.get("version") not in (1, 2)
             or data.get("direction") != "reference_to_moving"
             or data.get("units") != "micrometer"
             or data.get("model") not in ("affine", "similarity")
@@ -168,14 +184,23 @@ class FiducialTransform:
                 _Grid(tuple(data[key]["size"]), tuple(data[key]["spacing"])) for key in ("reference", "moving")
             )
             spline = None
+            tps = None
             if data["spline"] is not None:
                 spline = sitk.BSplineTransform(2, 3)
                 spline.SetFixedParameters(data["spline"]["fixed_parameters"])
                 spline.SetParameters(data["spline"]["parameters"])
+            elif data["version"] == 2:
+                params = data["tps"]
+                tps = _ThinPlateSpline(
+                    np.asarray(params["reference"], dtype=np.float64),
+                    np.asarray(params["displacement"], dtype=np.float64),
+                    float(params["scale"]),
+                    float(params["smoothing"]),
+                )
         except (KeyError, TypeError) as error:
             msg = "Invalid grid or spline data in the fiducial transform."
             raise ValueError(msg) from error
-        return cls(data["model"], reference, moving, affine, spline)
+        return cls(data["model"], reference, moving, affine, spline, tps)
 
     def export(self, moving: PathLike, output: PathLike, *, tile_size: int = 512, overwrite: bool = False) -> Path:
         """Apply this transform to the moving image and write a tiled full-resolution OME-TIFF."""
@@ -230,6 +255,7 @@ def register_fiducial(
     selection: Selection = "neighborhood",
     model: LinearModel = "affine",
     nonlinear: bool = False,
+    nonlinear_model: NonlinearModel | None = None,
     max_side: int = 2048,
     max_features: int = 5000,
     refine_tiles: int = 6,
@@ -243,7 +269,8 @@ def register_fiducial(
     """Register each moving image directly to the reference, with shared reference features.
 
     The RANSAC threshold is in moving preview pixels. With neighborhood selection, local
-    displacement agreement also filters fine landmarks. ``refine_tiles`` caps windows per
+    displacement agreement also filters fine landmarks. ``nonlinear=True`` selects B-spline
+    by default. Setting ``nonlinear_model`` selects and enables that fit. ``refine_tiles`` caps windows per
     axis. Outputs include per-image transforms and matches and a batch report. Failed moving
     images have an error in the result and do not interrupt the remaining registrations.
     """
@@ -256,6 +283,11 @@ def register_fiducial(
     if model not in ("affine", "similarity") or selection not in ("ransac", "neighborhood"):
         msg = "Unknown fiducial linear model or point selection."
         raise ValueError(msg)
+    if nonlinear_model not in (None, "bspline", "tps"):
+        msg = "Unknown fiducial nonlinear model."
+        raise ValueError(msg)
+    if nonlinear and nonlinear_model is None:
+        nonlinear_model = "bspline"
     if (
         max_side < 64
         or min_inliers < 3
@@ -303,7 +335,7 @@ def register_fiducial(
                 )
                 _check_destinations(destinations, (Path(reference.path).resolve(), path.resolve()), overwrite)
                 transform, landmarks, reason = _register_pair(
-                    image, ref_grid, ref_features, ref_fine, settings, max_side, nonlinear
+                    image, ref_grid, ref_features, ref_fine, settings, max_side, nonlinear_model
                 )
                 # Publish the transform last so it indicates a completed fit with available diagnostics.
                 _write_landmarks(landmark_path, transform, landmarks)
@@ -342,7 +374,12 @@ def register_fiducial(
             "reference": asdict(reference),
             "reference_seconds": reference_seconds,
             "moving_images": [asdict(image) for image in images],
-            "settings": {**asdict(settings), "max_side": max_side, "nonlinear": nonlinear},
+            "settings": {
+                **asdict(settings),
+                "max_side": max_side,
+                "nonlinear": nonlinear_model is not None,
+                "nonlinear_model": nonlinear_model,
+            },
             "results": [asdict(result) for result in results],
         },
     )
@@ -388,7 +425,7 @@ def _register_pair(
     ref_fine: _Plane,
     settings: _Settings,
     max_side: int,
-    nonlinear: bool,
+    nonlinear_model: NonlinearModel | None,
 ) -> tuple[FiducialTransform, tuple[_Landmarks, _Landmarks], str | None]:
     reader = _open_reader(image.path)
     try:
@@ -417,15 +454,20 @@ def _register_pair(
     else:
         fine_inliers[selected] = accepted
     spline, reason = None, None
-    if nonlinear:
+    if nonlinear_model is not None:
         if settings.selection == "ransac":
             selected = fine_inliers
         extent = (np.asarray(ref_grid.size) - 1) * ref_grid.spacing
         try:
-            spline, reason = _fit_spline(fine_ref[selected], fine_mov[selected], matrix, extent)
-        except RuntimeError as error:
-            reason = f"B-spline fitting failed: {error}"
-    transform = FiducialTransform(settings.model, ref_grid, mov_grid, matrix, spline)
+            spline, reason = _fit_spline(fine_ref[selected], fine_mov[selected], matrix, extent, nonlinear_model)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError) as error:
+            reason = f"{nonlinear_model} fitting failed: {error}"
+    if isinstance(spline, _ThinPlateSpline):
+        transform = FiducialTransform(settings.model, ref_grid, mov_grid, matrix, tps=spline)
+        controls = {tuple(point) for point in spline.reference}
+        selected = np.array([tuple(point) in controls for point in fine_ref])
+    else:
+        transform = FiducialTransform(settings.model, ref_grid, mov_grid, matrix, spline)
     landmarks = (
         _Landmarks("coarse", coarse_ref, coarse_mov, coarse_inliers),
         _Landmarks("fine", fine_ref, fine_mov, fine_inliers, selected if spline is not None else None),
@@ -478,7 +520,7 @@ def _write_landmarks(path: Path, transform: FiducialTransform, landmarks: Sequen
 def _write_registered_tiff(reader: BaseReader, transform: FiducialTransform, output: Path, tile_size: int) -> None:
     x, y = transform.reference.size
     spacing = transform.reference.spacing
-    itk_transform = transform.as_sitk()
+    itk_transform = transform.as_sitk() if transform.tps is None else None
     extrasamples = None
     if reader.is_rgb:
         samples = reader.get_channel(0, split_rgb=False).shape[-1]
@@ -496,10 +538,13 @@ def _write_registered_tiff(reader: BaseReader, transform: FiducialTransform, out
             for top in range(0, y, tile_size):
                 for left in range(0, x, tile_size):
                     region = (top, left, min(tile_size, y - top), min(tile_size, x - left))
+                    tile_transform = (
+                        itk_transform if itk_transform is not None else _displacement_tile(transform, region)
+                    )
                     layers = [
                         resample_region(
                             reader,
-                            itk_transform,
+                            tile_transform,
                             channel,
                             origin=(0.0, 0.0),
                             spacing=spacing,
@@ -534,3 +579,16 @@ def _write_registered_tiff(reader: BaseReader, transform: FiducialTransform, out
             maxworkers=1,
             metadata=metadata,
         )
+
+
+def _displacement_tile(transform: FiducialTransform, region: tuple[int, int, int, int]) -> sitk.Transform:
+    """Evaluate a TPS once per output tile so all channels share the same displacement."""
+    top, left, height, width = region
+    sx, sy = transform.reference.spacing
+    xx, yy = np.meshgrid(np.arange(left, left + width) * sx, np.arange(top, top + height) * sy)
+    points = np.column_stack((xx.ravel(), yy.ravel()))
+    displacement = transform._map_physical(points) - points
+    field = sitk.GetImageFromArray(displacement.reshape(height, width, 2), isVector=True)
+    field.SetOrigin((left * sx, top * sy))
+    field.SetSpacing((sx, sy))
+    return sitk.DisplacementFieldTransform(field)

@@ -210,6 +210,9 @@ class ImageWrapper:
                     quiet=self.quiet,
                     scene_index=reader_kws.get("scene_index", None),
                 )
+                # the modality pixel size can be overridden by the user, and crops/translations are in its units
+                if self.modality.pixel_size and self._reader.resolution != self.modality.pixel_size:
+                    self._reader.resolution = self.modality.pixel_size
             except Exception as exc:
                 if self.on_error == "raise":
                     raise

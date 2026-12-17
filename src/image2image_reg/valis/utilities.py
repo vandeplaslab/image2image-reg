@@ -15,9 +15,10 @@ from koyo.typing import PathLike
 from loguru import logger
 
 if ty.TYPE_CHECKING:
+    from image2image_valis.io import SlideReader
     from image2image_valis.project import Project, Settings
 
-    from image2image_reg.models import Preprocessing
+    from image2image_reg.models import Modality, Preprocessing
 
 # name of the processor registered in `image2image_valis` that runs the image2image-reg intensity pre-processing
 I2REG_PROCESSOR = "i2reg"
@@ -324,6 +325,22 @@ def build_settings(
         },
         crop=get_crop(crop) or "overlap",
     )
+
+
+def open_modality_reader(modality: Modality) -> SlideReader:
+    """Open the image of a modality with its scene and, when the file has no pixel size, its pixel size.
+
+    A modality pixel size of 1.0 is the default of an unset value, so it is not used as a fallback.
+    """
+    from image2image_valis.io import get_reader
+
+    kws: dict[str, ty.Any] = {}
+    scene_index = (modality.reader_kws or {}).get("scene_index")
+    if scene_index is not None:
+        kws["scene_index"] = scene_index
+    if modality.pixel_size != 1.0:
+        kws["pixel_size_um"] = modality.pixel_size
+    return get_reader(modality.path, **kws)
 
 
 def get_slide_name(path: PathLike) -> str:

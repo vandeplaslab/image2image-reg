@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import cv2
 import numpy as np
 import SimpleITK as sitk
+from scipy.interpolate import RBFInterpolator
 from scipy.spatial import cKDTree
 
 if TYPE_CHECKING:
@@ -18,6 +19,7 @@ Detector = Literal["sift", "orb"]
 Matcher = Literal["ratio", "mutual"]
 Selection = Literal["ransac", "neighborhood"]
 LinearModel = Literal["similarity", "affine"]
+NonlinearModel = Literal["bspline", "tps"]
 Preprocessing = Literal["intensity", "invert", "hematoxylin"]
 
 
@@ -259,9 +261,67 @@ def _map_points(transform: sitk.Transform, points: NDArray) -> NDArray:
     return np.asarray([transform.TransformPoint(point) for point in points], dtype=np.float64).reshape(-1, 2)
 
 
+_MAX_TPS_LANDMARKS = 128
+_TPS_SMOOTHING = 0.001
+
+
+@dataclass(frozen=True)
+class _ThinPlateSpline:
+    reference: NDArray[np.float64]
+    displacement: NDArray[np.float64]
+    scale: float
+    smoothing: float
+    _interpolator: RBFInterpolator = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if (
+            self.reference.ndim != 2
+            or self.reference.shape[1] != 2
+            or not 3 <= len(self.reference) <= _MAX_TPS_LANDMARKS
+            or self.reference.shape != self.displacement.shape
+            or not np.isfinite(self.reference).all()
+            or not np.isfinite(self.displacement).all()
+            or not 0 < self.scale < np.inf
+            or not 0 < self.smoothing < np.inf
+        ):
+            msg = "Invalid thin-plate spline control points, scale or smoothing."
+            raise ValueError(msg)
+        interpolator = RBFInterpolator(
+            self.reference / self.scale,
+            self.displacement / self.scale,
+            kernel="thin_plate_spline",
+            smoothing=self.smoothing,
+        )
+        object.__setattr__(self, "_interpolator", interpolator)
+
+    def map_points(self, points: NDArray) -> NDArray:
+        if not len(points):
+            return points.copy()
+        warped = np.empty_like(points, dtype=np.float64)
+        for start in range(0, len(points), 8192):
+            batch = points[start : start + 8192]
+            warped[start : start + len(batch)] = batch + self.scale * self._interpolator(batch / self.scale)
+        return warped
+
+
+def _spread_controls(points: NDArray) -> NDArray:
+    """Keep a bounded set of controls spread over the matched tissue."""
+    if len(points) <= _MAX_TPS_LANDMARKS:
+        return np.arange(len(points))
+    indices = np.empty(_MAX_TPS_LANDMARKS, dtype=int)
+    nearest = np.full(len(points), np.inf)
+    candidate = np.linalg.norm(points - points.mean(axis=0), axis=1).argmin()
+    for i in range(len(indices)):
+        indices[i] = candidate
+        distances = np.sum((points - points[candidate]) ** 2, axis=1)
+        np.minimum(nearest, distances, out=nearest)
+        candidate = nearest.argmax()
+    return indices
+
+
 def _fit_spline(
-    reference: NDArray, moving: NDArray, matrix: NDArray, extent: NDArray
-) -> tuple[sitk.BSplineTransform | None, str | None]:
+    reference: NDArray, moving: NDArray, matrix: NDArray, extent: NDArray, model: NonlinearModel = "bspline"
+) -> tuple[sitk.BSplineTransform | _ThinPlateSpline | None, str | None]:
     if len(reference) < 24:
         return None, "Fewer than 24 usable landmarks for nonlinear fitting."
     cells = np.unique(np.clip((reference / extent * 4).astype(int), 0, 3), axis=0)
@@ -272,17 +332,25 @@ def _fit_spline(
     domain.SetSpacing((extent / 31).tolist())
     target = (moving - matrix[:, 2]) @ np.linalg.inv(matrix[:, :2]).T
 
-    def fit(indices: NDArray) -> sitk.BSplineTransform:
+    def fit(indices: NDArray) -> sitk.BSplineTransform | _ThinPlateSpline:
+        if model == "tps":
+            indices = indices[_spread_controls(reference[indices])]
+            return _ThinPlateSpline(
+                reference[indices], target[indices] - reference[indices], float(extent.max()), _TPS_SMOOTHING
+            )
         transform = sitk.LandmarkBasedTransformInitializer(
             sitk.BSplineTransform(2, 3), reference[indices].ravel(), target[indices].ravel(), [], domain, 6
         )
         return sitk.BSplineTransform(transform)
 
+    def evaluate(spline: sitk.BSplineTransform | _ThinPlateSpline, points: NDArray) -> NDArray:
+        return spline.map_points(points) if isinstance(spline, _ThinPlateSpline) else _map_points(spline, points)
+
     indices = np.random.default_rng(0).permutation(len(reference))
     train, test = indices[len(indices) // 5 :], indices[: len(indices) // 5]
     candidate = fit(train)
     affine_error = np.linalg.norm(_predict(matrix, reference[test]) - moving[test], axis=1)
-    spline_error = np.linalg.norm(_predict(matrix, _map_points(candidate, reference[test])) - moving[test], axis=1)
+    spline_error = np.linalg.norm(_predict(matrix, evaluate(candidate, reference[test])) - moving[test], axis=1)
     if not np.isfinite(spline_error).all() or np.median(spline_error) >= np.median(affine_error) * 0.95:
         return None, "Nonlinear fit did not improve median held-out landmark error by 5%."
     if np.percentile(spline_error, 95) > np.percentile(affine_error, 95) * 1.05:
@@ -293,9 +361,14 @@ def _fit_spline(
     samples = np.column_stack((xx.ravel(), yy.ravel()))
     step_x, step_y = extent / 10000
     shift_x, shift_y = np.array([step_x, 0]), np.array([0, step_y])
-    dx = (_map_points(spline, samples + shift_x) - _map_points(spline, samples - shift_x)) / (2 * step_x)
-    dy = (_map_points(spline, samples + shift_y) - _map_points(spline, samples - shift_y)) / (2 * step_y)
+    dx = (evaluate(spline, samples + shift_x) - evaluate(spline, samples - shift_x)) / (2 * step_x)
+    dy = (evaluate(spline, samples + shift_y) - evaluate(spline, samples - shift_y)) / (2 * step_y)
     jacobian = dx[:, 0] * dy[:, 1] - dx[:, 1] * dy[:, 0]
     if not np.isfinite(jacobian).all() or jacobian.min() < 0.1:
         return None, "Nonlinear fit folded or compressed the reference grid excessively."
+    if isinstance(spline, _ThinPlateSpline):
+        observed = np.linalg.norm(spline.displacement, axis=1).max()
+        extrapolated = np.linalg.norm(spline.map_points(samples) - samples, axis=1).max()
+        if extrapolated > 3 * observed:
+            return None, "Thin-plate spline extrapolated beyond three times the observed landmark displacement."
     return spline, None

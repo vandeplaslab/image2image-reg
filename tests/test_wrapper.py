@@ -320,3 +320,36 @@ def test_mask_in_full_resolution_pixels_matches_downsampled_image(
     assert mask.shape == tissue.shape
     assert wrapper.image.GetSpacing()[0] > 1 or (downsample == 1 and max_registration_pixels is None)
     assert (tissue & mask).sum() / (tissue | mask).sum() > 0.95
+
+
+@pytest.mark.parametrize("pixel_size", [1.0, 0.5])
+@pytest.mark.parametrize(
+    ("downsample", "max_registration_pixels"),
+    [(1, None), (2, None), (4, None), (1, 30_000)],
+)
+def test_crop_in_micrometers_matches_downsampled_image(
+    tmp_path, pixel_size: float, downsample: int, max_registration_pixels: int | None
+) -> None:
+    """Crops are stored in micrometers of the modality pixel size, even if the file reports a different one."""
+    import tifffile
+
+    path = tmp_path / "tissue.tiff"  # no pixel size metadata, so the reader reports 1.0
+    array = np.zeros((400, 600), dtype=np.uint8)
+    array[80:240, 120:360] = 200
+    tifffile.imwrite(path, array)
+    x, y, width, height = 100, 60, 280, 200  # full-resolution pixels
+    crop_bbox = tuple(int(value * pixel_size) for value in (x, y, width, height))
+    preprocessing = Preprocessing.fluorescence(use_crop=True, crop_bbox=crop_bbox, downsample=downsample)
+    modality = Modality(name="tissue", path=path, pixel_size=pixel_size, preprocessing=preprocessing)
+
+    wrapper = ImageWrapper(modality, quiet=True)
+    wrapper.preprocess(max_registration_pixels=max_registration_pixels)
+
+    image = sitk.GetArrayFromImage(wrapper.image)
+    factor = wrapper.image.GetSpacing()[0] / pixel_size
+    assert image.shape == pytest.approx((height / factor, width / factor), abs=1)
+    rows = (np.arange(image.shape[0]) * factor).astype(int).clip(0, height - 1)
+    cols = (np.arange(image.shape[1]) * factor).astype(int).clip(0, width - 1)
+    expected = array[y : y + height, x : x + width][np.ix_(rows, cols)] > 100
+    tissue = image > image.max() / 2
+    assert (tissue & expected).sum() / (tissue | expected).sum() > 0.95

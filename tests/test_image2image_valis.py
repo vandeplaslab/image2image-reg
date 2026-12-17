@@ -740,3 +740,51 @@ def test_valis_merge_of_mixed_data_types_keeps_the_images(
     names = sorted(Path(p).name for p in obj.write())
     assert names == ["s0.ome.tiff", "s1.ome.tiff"], names
     assert any("different data types" in message for message in warnings_log)
+
+
+def test_open_modality_reader_uses_scene_and_pixel_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scene of a modality is opened and its pixel size is used when the file has none."""
+    pytest.importorskip("image2image_valis")
+    import tifffile
+
+    from image2image_reg.models import Modality
+    from image2image_reg.valis.utilities import open_modality_reader
+
+    path = tmp_path / "plain.tif"
+    tifffile.imwrite(path, np.zeros((64, 64), np.uint16))
+    with open_modality_reader(Modality(name="a", path=path, pixel_size=0.5)) as reader:
+        assert reader.pixel_size_um == 0.5
+    with open_modality_reader(Modality(name="a", path=path)) as reader:
+        assert reader.pixel_size_um is None
+    with_metadata = _write(tmp_path / "meta.ome.tiff", np.zeros((64, 64), np.uint16), PIXEL_SIZE)
+    with open_modality_reader(Modality(name="a", path=with_metadata, pixel_size=0.5)) as reader:
+        assert reader.pixel_size_um == PIXEL_SIZE
+
+    seen: dict[str, ty.Any] = {}
+    monkeypatch.setattr("image2image_valis.io.get_reader", lambda path, **kws: seen.update(kws))
+    open_modality_reader(Modality(name="a", path=path, pixel_size=0.5, reader_kws={"scene_index": 2}))
+    assert seen == {"scene_index": 2, "pixel_size_um": 0.5}
+
+
+def test_valis_registration_keeps_the_modality_pixel_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Images without a pixel size are registered and exported with the pixel size of their modality."""
+    pytest.importorskip("image2image_valis")
+    import tifffile
+
+    from image2image_reg.workflows.valis import VALIS_ENV_VAR, ValisReg
+
+    monkeypatch.setenv(VALIS_ENV_VAR, "1")
+    big = _blob_tissue()
+    obj = ValisReg(name="plain", output_dir=tmp_path, micro_registration=False, non_rigid_registration=False)
+    for i, image in enumerate([_crop(big), _crop(big, 9, -6)]):
+        path = tmp_path / "slides" / f"s{i}.tif"
+        path.parent.mkdir(exist_ok=True)
+        tifffile.imwrite(path, image)
+        obj.add_modality(f"s{i}", path, pixel_size=0.5, preprocessing=Preprocessing(method="auto"))
+    obj.set_reference(name="s0")
+    obj.save()
+    obj.register()
+    assert [slide.pixel_size_um for slide in obj.registrar.slides] == [0.5, 0.5]
+    exported = obj.write(write_merged=False)
+    with tifffile.TiffFile(exported[0]) as tif:
+        assert 'PhysicalSizeX="0.5"' in (tif.ome_metadata or "")
