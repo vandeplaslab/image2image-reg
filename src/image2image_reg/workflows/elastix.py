@@ -1205,10 +1205,40 @@ class ElastixReg(Workflow):
                 )
         return out
 
-    def preview(self, pyramid: int = -1, overwrite: bool = False, **kwargs: ty.Any) -> None:
-        """Preview registration."""
+    def preview(
+        self,
+        pyramid: int = -1,
+        overwrite: bool = False,
+        zoom: bool = False,
+        n_zoom: int = 4,
+        zoom_size: int = 512,
+        zoom_rois: ty.Sequence[tuple[float, float, float, float]] | None = None,
+        **kwargs: ty.Any,
+    ) -> None:
+        """Preview registration.
+
+        Parameters
+        ----------
+        pyramid : int
+            Pyramid level of the low-resolution overview images.
+        overwrite : bool
+            Overwrite existing preview images.
+        zoom : bool
+            Also export full-resolution zoomed-in crops of each registration path to `Overlap/zoom`.
+        n_zoom : int
+            Number of automatically selected zoom regions per registration path.
+        zoom_size : int
+            Width and height (px) of automatically selected zoom regions, at the target's native resolution.
+        zoom_rois : sequence of (x, y, width, height), optional
+            Zoom regions in um, relative to the top-left corner of the registered target image. When provided, these
+            replace the automatically selected regions.
+        **kwargs
+            Ignored; accepted for compatibility with other workflows.
+        """
         self.load_preprocessed_cache()
         self._generate_overlap_image(pyramid=pyramid, overwrite=overwrite)
+        if zoom:
+            self._generate_zoom_images(n_zoom=n_zoom, zoom_size=zoom_size, zoom_rois=zoom_rois, overwrite=overwrite)
 
     def _generate_overlap_image(self, pyramid: int = -1, overwrite: bool = False) -> None:
         """Generate overlap of images."""
@@ -1337,6 +1367,144 @@ class ElastixReg(Workflow):
             save_rgb(path, overlap)
             logger.trace(f"Saved overlap image to '{path}'.")
         return images, greys, names
+
+    @property
+    def zoom_dir(self) -> Path:
+        """Directory of zoomed-in preview images."""
+        directory = self.overlap_dir / "zoom"
+        directory.mkdir(exist_ok=True, parents=True)
+        return directory
+
+    def _generate_zoom_images(
+        self,
+        n_zoom: int = 4,
+        zoom_size: int = 512,
+        zoom_rois: ty.Sequence[tuple[float, float, float, float]] | None = None,
+        overwrite: bool = False,
+    ) -> None:
+        """Export full-resolution zoomed-in crops of every registration path."""
+        if not self.is_registered:
+            self.check_registration()
+            logger.warning("Project has not been registered. Cannot generate zoom images.")
+            return
+        for source in self.registration_paths:
+            self._generate_zoom_images_for_modality(
+                source, n_zoom=n_zoom, zoom_size=zoom_size, zoom_rois=zoom_rois, overwrite=overwrite
+            )
+
+    def _generate_zoom_images_for_modality(
+        self,
+        source: str,
+        n_zoom: int = 4,
+        zoom_size: int = 512,
+        zoom_rois: ty.Sequence[tuple[float, float, float, float]] | None = None,
+        overwrite: bool = False,
+        overview_size: int = 1024,
+    ) -> list[Path]:
+        """Export zoomed-in crops of `source`, any through modality and the target, in the target's output space.
+
+        Crops are resampled from the original images at full resolution, reading only the required source regions.
+        """
+        import numpy as np
+        import SimpleITK as sitk
+        from image2image_io.utils.utilities import get_pyramid_for_min_size
+        from koyo.visuals import save_rgb
+
+        from image2image_reg.elastix.tiles import resample_region
+        from image2image_reg.elastix.transform import transform_images_for_pyramid
+        from image2image_reg.utils.visuals import prepare_images_for_overlap
+        from image2image_reg.utils.zoom import fit_crop, render_zoom_panel, roi_to_crop, select_zoom_regions
+
+        target_pair = self.registration_paths[source]
+        target, through = (target_pair[-1], target_pair[0]) if len(target_pair) == 2 else (target_pair[0], None)
+        names = [target, through, source] if through else [target, source]
+        wrappers, transforms = [], []
+        target_seq = None
+        for name in names:
+            wrapper = self.get_wrapper(name=name)
+            if wrapper is None:
+                raise ValueError(f"Could not find wrapper for {name}")
+            _, transform_seq, _ = self._prepare_transform(name)
+            if transform_seq is None and name != target:
+                raise ValueError(f"Transformation is None for {name}")
+            if name == target:
+                target_seq = transform_seq
+            wrappers.append(wrapper)
+            transforms.append(
+                sitk.Transform(2, sitk.sitkIdentity) if transform_seq is None else transform_seq.final_transform
+            )
+
+        # output grid of the registered target image, in um
+        readers = [wrapper.reader for wrapper in wrappers]
+        target_reader = readers[0]
+        if target_seq is not None:
+            origin = (float(target_seq.output_origin[0]), float(target_seq.output_origin[1]))
+            grid_spacing = (float(target_seq.output_spacing[0]), float(target_seq.output_spacing[1]))
+            grid_size = (int(target_seq.output_size[0]), int(target_seq.output_size[1]))
+        else:
+            origin = (0.0, 0.0)
+            grid_spacing = (target_reader.resolution, target_reader.resolution)
+            grid_size = (target_reader.image_shape[1], target_reader.image_shape[0])
+        extent = (grid_size[0] * grid_spacing[0], grid_size[1] * grid_spacing[1])
+        spacing = float(target_reader.resolution)
+
+        if zoom_rois:
+            crops = [crop for roi in zoom_rois if (crop := roi_to_crop(roi, spacing, extent)) is not None]
+            if len(crops) != len(zoom_rois):
+                logger.warning(
+                    f"Some zoom regions are outside of the '{target}' image extent {extent} and were skipped."
+                )
+        else:
+            # select regions on a low-resolution overview of the registered target image
+            pyramid = get_pyramid_for_min_size(target_reader, overview_size, 2 * overview_size, -1)
+            if target_seq is not None:
+                overview_spacing = max(max(extent) / overview_size, min(grid_spacing))
+                target_seq.set_output_spacing(
+                    (overview_spacing, overview_spacing),
+                    (max(1, round(extent[0] / overview_spacing)), max(1, round(extent[1] / overview_spacing))),
+                )
+            overview = transform_images_for_pyramid(wrappers[0], target_seq, pyramid)
+            overview = prepare_images_for_overlap([overview])[0]
+            scale_x, scale_y = extent[0] / overview.shape[1], extent[1] / overview.shape[0]
+            window = round(zoom_size * spacing / max(scale_x, scale_y))
+            centres = select_zoom_regions(overview, n_zoom, window)
+            crops = [
+                fit_crop(((x + 0.5) * scale_x, (y + 0.5) * scale_y), zoom_size, spacing, extent) for y, x in centres
+            ]
+
+        paths = []
+        for x, y, crop_spacing, width, height in crops:
+            width_um, height_um = width * crop_spacing, height * crop_spacing
+            path = self.zoom_dir / f"zoom_{source}_to_{target}_x{x:.0f}_y{y:.0f}_w{width_um:.0f}_h{height_um:.0f}.png"
+            logger.info(
+                f"Zoom region for {source} -> {target}: x={x:.1f}, y={y:.1f}, width={width_um:.1f},"
+                f" height={height_um:.1f} um ({width}x{height} px)."
+            )
+            if path.exists() and not overwrite:
+                logger.warning(f"Zoom image already exists at '{path}'. Skipping.")
+                continue
+            crop_origin = (origin[0] + x, origin[1] + y)
+            images = []
+            for reader, transform in zip(readers, transforms, strict=True):
+                channels = [0, 1, 2] if reader.is_rgb else reader.channel_ids[:1]
+                crop = [
+                    resample_region(
+                        reader,
+                        transform,
+                        channel,
+                        origin=crop_origin,
+                        spacing=(crop_spacing, crop_spacing),
+                        region=(0, 0, height, width),
+                    )
+                    for channel in channels
+                ]
+                images.append(np.stack(crop, axis=-1) if reader.is_rgb else crop[0])
+            if all(np.ptp(image) == 0 for image in images):
+                logger.warning(f"Zoom region '{path.name}' has no signal in any modality.")
+            save_rgb(path, render_zoom_panel(images, names))
+            logger.trace(f"Saved zoom image to '{path}'.")
+            paths.append(path)
+        return paths
 
     def write(
         self,
