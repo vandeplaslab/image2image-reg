@@ -230,12 +230,17 @@ def test_prepare_transform_does_not_hide_missing_cache(tmp_path, images):
         obj._prepare_transform("a")
 
 
-def test_prepare_not_registered_transform_applies_original_size_once(tmp_path, images):
+@pytest.mark.parametrize("kind", ["bbox", "polygon"])
+def test_prepare_not_registered_transform_applies_original_size_once(tmp_path, images, kind):
     """B2: cropped not-registered modality must only get the original-size transform once."""
     obj = _make_project(tmp_path, images)
     modality = obj.modalities["b"]
     modality.preprocessing.use_crop = True
-    modality.preprocessing.crop_bbox = (20, 10, 80, 60)
+    if kind == "bbox":
+        modality.preprocessing.crop_bbox = (20, 10, 80, 60)
+    else:
+        # a polygon crops to its bounding box, here the same as the bbox above
+        modality.preprocessing.crop_polygon = [np.array([[20, 10], [100, 10], [20, 70]])]
     wrapper = obj._preprocess_image(modality, max_registration_pixels=None)
     # registration stores the original-size transform of the target
     obj.original_size_transforms["b"] = wrapper.original_size_transform

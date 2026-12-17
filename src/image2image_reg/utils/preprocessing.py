@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 
 import cv2
@@ -24,7 +25,7 @@ from image2image_reg.elastix.transform_utils import (
 )
 from image2image_reg.enums import BackgroundSubtractType, ImageType
 from image2image_reg.models import Preprocessing
-from image2image_reg.models.bbox import BoundingBox
+from image2image_reg.models.bbox import BoundingBox, Polygon
 
 # Background removal kernel diameters in micrometers. They are converted to pixels using the pixel size of the image
 # being processed, so the small preview image and the full registration image are processed the same way.
@@ -758,35 +759,47 @@ def preprocess_spatial(
 
         original_size_transform = None
         if preprocessing.use_crop and (preprocessing.crop_bbox or preprocessing.crop_polygon):
+            # crops are in micrometers; a polygon crops to its bounding box
             if preprocessing.crop_bbox:
-                translation_transform = generate_rigid_translation_transform(
-                    image,
-                    pixel_size,
-                    preprocessing.crop_bbox.x[0],
-                    preprocessing.crop_bbox.y[0],
-                    preprocessing.crop_bbox.width[0],
-                    preprocessing.crop_bbox.height[0],
-                )
-                transforms.append(translation_transform)
-                composite_transform, _, final_tform = prepare_wsireg_transform_data(
-                    {"initial": [translation_transform]},
-                )
-                image = transform_plane(image, final_tform, composite_transform)
-                original_size_transform = generate_rigid_original_transform(
-                    original_size,
-                    deepcopy(translation_transform),
-                )
+                crop = preprocessing.crop_bbox
+                x, y, width, height = crop.x[0], crop.y[0], crop.width[0], crop.height[0]
+            else:
+                crop = preprocessing.crop_polygon
+                xy = np.concatenate([np.asarray(xy_) for xy_ in crop.xy])
+                x, y = (int(v) for v in np.floor(xy.min(axis=0)))
+                width, height = (math.ceil(v) for v in xy.max(axis=0) - (x, y))
+            translation_transform = generate_rigid_translation_transform(image, pixel_size, x, y, width, height)
+            transforms.append(translation_transform)
+            composite_transform, _, final_tform = prepare_wsireg_transform_data(
+                {"initial": [translation_transform]},
+            )
+            image = transform_plane(image, final_tform, composite_transform)
+            original_size_transform = generate_rigid_original_transform(
+                original_size,
+                deepcopy(translation_transform),
+            )
 
-                if mask is not None:
-                    mask.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
-                    mask = transform_plane(mask, final_tform, composite_transform)
-                logger.trace(
-                    f"Applied cropping ({preprocessing.crop_bbox}) in {timer(since_last=True)} ({image.GetSize()})"
-                )
-            elif preprocessing.crop_polygon:
-                logger.trace(f"Cropping to mask - {preprocessing.crop_polygon}")
-                logger.warning("Polygon cropping not implemented yet")
+            if mask is not None:
+                mask.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
+                mask = transform_plane(mask, final_tform, composite_transform)
+            if preprocessing.crop_bbox is None:
+                image = _zero_outside_polygon(image, crop.xy, (x, y), pixel_size)
+            logger.trace(f"Applied cropping ({crop}) in {timer(since_last=True)} ({image.GetSize()})")
     return image, mask, transforms, original_size_transform  # type: ignore[return-value]
+
+
+def _zero_outside_polygon(
+    image: sitk.Image, polygons: list[np.ndarray], origin: tuple[int, int], pixel_size: float
+) -> sitk.Image:
+    """Set pixels outside the polygons (xy, micrometers) to 0, where `origin` is the image's top-left corner."""
+    width, height = image.GetSize()[:2]  # type: ignore[no-untyped-call]
+    keep = Polygon([(np.asarray(xy) - origin) / pixel_size for xy in polygons]).to_mask((height, width))
+    array = sitk.GetArrayFromImage(image)  # type: ignore[no-untyped-call]
+    if image.GetNumberOfComponentsPerPixel() > 1:  # type: ignore[no-untyped-call]
+        keep = keep[..., None]
+    masked = sitk.GetImageFromArray(array * keep, isVector=image.GetNumberOfComponentsPerPixel() > 1)  # type: ignore[no-untyped-call]
+    masked.CopyInformation(image)  # type: ignore[no-untyped-call]
+    return masked
 
 
 def create_thumbnail(input_image: sitk.Image, max_thumbnail_size: int = 512) -> sitk.Image:

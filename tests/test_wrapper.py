@@ -322,24 +322,37 @@ def test_mask_in_full_resolution_pixels_matches_downsampled_image(
     assert (tissue & mask).sum() / (tissue | mask).sum() > 0.95
 
 
+@pytest.mark.parametrize("kind", ["bbox", "polygon"])
 @pytest.mark.parametrize("pixel_size", [1.0, 0.5])
 @pytest.mark.parametrize(
     ("downsample", "max_registration_pixels"),
     [(1, None), (2, None), (4, None), (1, 30_000)],
 )
 def test_crop_in_micrometers_matches_downsampled_image(
-    tmp_path, pixel_size: float, downsample: int, max_registration_pixels: int | None
+    tmp_path, kind: str, pixel_size: float, downsample: int, max_registration_pixels: int | None
 ) -> None:
-    """Crops are stored in micrometers of the modality pixel size, even if the file reports a different one."""
+    """Crops are stored in micrometers of the modality pixel size, even if the file reports a different one.
+
+    A polygon crops to its bounding box and blanks the pixels outside the polygon.
+    """
     import tifffile
+
+    from image2image_reg.models.bbox import Polygon
 
     path = tmp_path / "tissue.tiff"  # no pixel size metadata, so the reader reports 1.0
     array = np.zeros((400, 600), dtype=np.uint8)
     array[80:240, 120:360] = 200
     tifffile.imwrite(path, array)
     x, y, width, height = 100, 60, 280, 200  # full-resolution pixels
-    crop_bbox = tuple(int(value * pixel_size) for value in (x, y, width, height))
-    preprocessing = Preprocessing.fluorescence(use_crop=True, crop_bbox=crop_bbox, downsample=downsample)
+    expected_full = array[y : y + height, x : x + width] > 100
+    if kind == "bbox":
+        crop_kws = {"crop_bbox": tuple(int(value * pixel_size) for value in (x, y, width, height))}
+    else:
+        # triangle with the same bounding box as the rectangle above
+        triangle = np.array([[x, y], [x + width, y], [x, y + height]])
+        crop_kws = {"crop_polygon": [triangle * pixel_size]}
+        expected_full &= Polygon(triangle - (x, y)).to_mask((height, width))
+    preprocessing = Preprocessing.fluorescence(use_crop=True, downsample=downsample, **crop_kws)
     modality = Modality(name="tissue", path=path, pixel_size=pixel_size, preprocessing=preprocessing)
 
     wrapper = ImageWrapper(modality, quiet=True)
@@ -348,8 +361,9 @@ def test_crop_in_micrometers_matches_downsampled_image(
     image = sitk.GetArrayFromImage(wrapper.image)
     factor = wrapper.image.GetSpacing()[0] / pixel_size
     assert image.shape == pytest.approx((height / factor, width / factor), abs=1)
+    assert wrapper.original_size_transform is not None
     rows = (np.arange(image.shape[0]) * factor).astype(int).clip(0, height - 1)
     cols = (np.arange(image.shape[1]) * factor).astype(int).clip(0, width - 1)
-    expected = array[y : y + height, x : x + width][np.ix_(rows, cols)] > 100
+    expected = expected_full[np.ix_(rows, cols)]
     tissue = image > image.max() / 2
     assert (tissue & expected).sum() / (tissue | expected).sum() > 0.95
