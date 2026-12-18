@@ -187,9 +187,10 @@ def resize_image(
         Convert image to SimpleITK image.
     """
     with MeasureTimer() as timer:
-        shape = array.shape if hasattr(array, "shape") else array.GetSize()
+        # SimpleITK's `GetSize` is (x, y[, z]), so take the shape in numpy (row, column) order instead
+        shape = sitk.GetArrayViewFromImage(array).shape if isinstance(array, sitk.Image) else array.shape
         is_rgb = is_rgb if isinstance(is_rgb, bool) else guess_rgb(shape)
-        ndim = array.ndim if hasattr(array, "ndim") else array.GetDimension()
+        ndim = len(shape)
 
         if ndim == 2:
             height, width = shape

@@ -7,6 +7,14 @@ import SimpleITK as sitk
 # Maximum number of pixels used for registration to prevent excessive memory usage and long computation times.
 DEFAULT_MAX_REGISTRATION_PIXELS = 0  # 1_000_000_000
 
+# Smallest side (in pixels) the coarsest pyramid level keeps when a registration starts from a known alignment.
+# Coarser levels are skipped as they hold too little structure and can move the images away from that start.
+PRE_ALIGNED_MINIMUM_PYRAMID_SIZE = 256
+
+# Smallest side (in pixels) of the coarsest pyramid level of a registration that has to find the overlap itself, when
+# its pyramid is built from the image size.
+MINIMUM_PYRAMID_SIZE = 64
+
 # Increment when the output of background removal changes, so previously cached pre-processed images are not reused.
 BACKGROUND_SUBTRACT_VERSION = 2
 

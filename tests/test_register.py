@@ -446,9 +446,11 @@ def test_coregister_images_keeps_source_as_moving_and_target_as_fixed(tmp_path):
     source = MagicMock(spec=ImageWrapper)
     source.name = "source"
     source.initial_transforms = []
+    source.preprocessing = Preprocessing.basic()
     target = MagicMock(spec=ImageWrapper)
     target.name = "target"
     target.original_size_transform = None
+    target.preprocessing = Preprocessing.basic()
     transform = deepcopy(BASE_TRANSLATION_TRANSFORM)
     transform["TransformParameters"] = ["8", "-5"]
     transform["Size"] = ["96", "96"]
@@ -465,3 +467,4 @@ def test_coregister_images_keeps_source_as_moving_and_target_as_fixed(tmp_path):
 
     assert register.call_args.args[:2] == (source, target)
     assert register.call_args.kwargs["max_registration_pixels"] is None
+    assert register.call_args.kwargs["pre_aligned"] is False

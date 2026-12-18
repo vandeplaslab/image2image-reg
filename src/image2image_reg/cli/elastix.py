@@ -382,6 +382,24 @@ def add_modality_runner(
 
 
 @click.option(
+    "--landmark_weight",
+    help="Above zero, the landmarks also constrain the registration: their pull as a fraction of the pull of the"
+    " image similarity. With zero they only set the start.",
+    type=click.FloatRange(min=0),
+    default=0.0,
+    show_default=True,
+    required=False,
+)
+@click.option(
+    "-l",
+    "--landmarks",
+    help="Landmarks CSV with the same positions marked in the image the source is registered to (reference) and in"
+    " the source (moving). The registration starts from the transform fitted to them.",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    required=False,
+)
+@click.option(
     "-P",
     "--target_preprocessing",
     help="Kind of pre-processing that will be applied to the specified modality - this will override modality-specific"
@@ -448,9 +466,21 @@ def add_path_cmd(
     registration: ty.Sequence[str],
     source_preprocessing: str | None,
     target_preprocessing: str | None,
+    landmarks: str | None,
+    landmark_weight: float,
 ) -> None:
     """Create a path between the source, target (and maybe through) modalities."""
-    add_path_runner(project_dir, source, target, through, registration, source_preprocessing, target_preprocessing)
+    add_path_runner(
+        project_dir,
+        source,
+        target,
+        through,
+        registration,
+        source_preprocessing,
+        target_preprocessing,
+        landmarks,
+        landmark_weight,
+    )
 
 
 def add_path_runner(
@@ -461,9 +491,12 @@ def add_path_runner(
     registration: ty.Sequence[str],
     source_preprocessing: str | None = None,
     target_preprocessing: str | None = None,
+    landmarks: str | None = None,
+    landmark_weight: float = 0.0,
 ) -> None:
-    """Add images to the project."""
+    """Add a registration path to the project, see `ElastixReg.add_registration_path`."""
     from image2image_reg.workflows.elastix import ElastixReg
+    from image2image_reg.workflows.fiducial import load_landmarks
 
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", project_dir),
@@ -473,6 +506,8 @@ def add_path_runner(
         Parameter("Registration", "-R/--registration", registration),
         Parameter("Source pre-processing", "-S/--source_preprocessing", source_preprocessing),
         Parameter("Target pre-processing", "-P/--target_preprocessing", target_preprocessing),
+        Parameter("Landmarks", "-l/--landmarks", landmarks),
+        Parameter("Landmark weight", "--landmark_weight", landmark_weight),
     )
     obj = ElastixReg.from_path(project_dir)
     obj.set_logger()
@@ -482,6 +517,8 @@ def add_path_runner(
         list(registration),
         through,
         {"source": get_preprocessing(source_preprocessing), "target": get_preprocessing(target_preprocessing)},
+        landmarks=load_landmarks(landmarks) if landmarks else None,
+        landmark_weight=landmark_weight,
     )
     obj.save()
 
@@ -704,6 +741,36 @@ def _preprocess(path: PathLike, n_parallel: int, overwrite: bool = False) -> Pat
 @write_
 @zoom_
 @click.option(
+    "--nonlinear_pixel_size",
+    help="Pixel size (in um) at which non-linear models finish, e.g. 8. See --linear_pixel_size.",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    show_default=True,
+)
+@click.option(
+    "--linear_pixel_size",
+    help="Pixel size (in um) at which rigid, similarity and affine models finish, e.g. 2. The pyramid, step lengths,"
+    " sampler and number of iterations are then set from the image size and pixel size. Off by default.",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    show_default=True,
+)
+@click.option(
+    "--auto_mask/--no_auto_mask",
+    help="Restrict each registration to the tissue of its target image, when that has no mask.",
+    is_flag=True,
+    default=False,
+    show_default=True,
+)
+@click.option(
+    "--auto_initialize/--no_auto_initialize",
+    help="Search for the rotation, mirroring and shift that overlay each source image on its target and start the"
+    " registration from it. Not used for images with a manual alignment or landmarks.",
+    is_flag=True,
+    default=False,
+    show_default=True,
+)
+@click.option(
     "--initialize_with_mask/--no_initialize_with_mask",
     help="Keep elastix's automatic initialization when the target image has a mask. The centre of the target mask is"
     " then mapped onto the centre of the moving image (or of its mask). By default, a target mask starts the first"
@@ -743,6 +810,10 @@ def register_cmd(
     histogram_match: bool,
     minimum_pyramid_size: int | None,
     initialize_with_mask: bool,
+    auto_initialize: bool,
+    auto_mask: bool,
+    linear_pixel_size: float | None,
+    nonlinear_pixel_size: float | None,
     zoom: bool,
     write: bool,
     fmt: WriterMode,
@@ -768,6 +839,10 @@ def register_cmd(
         max_registration_pixels=max_registration_pixels,
         minimum_pyramid_size=minimum_pyramid_size,
         initialize_with_mask=initialize_with_mask,
+        auto_initialize=auto_initialize,
+        auto_mask=auto_mask,
+        linear_pixel_size=linear_pixel_size,
+        nonlinear_pixel_size=nonlinear_pixel_size,
         zoom=zoom,
         write_images=write,
         fmt=fmt,
@@ -811,6 +886,10 @@ def register_runner(
     minimum_pyramid_size: int | None = None,
     initialize_with_mask: bool = False,
     zoom: bool = False,
+    auto_initialize: bool = False,
+    auto_mask: bool = False,
+    linear_pixel_size: float | None = None,
+    nonlinear_pixel_size: float | None = None,
 ) -> None:
     """Register images."""
     print_parameters(
@@ -818,6 +897,10 @@ def register_runner(
         Parameter("Max registration pixels", "--max_registration_pixels", max_registration_pixels),
         Parameter("Minimum pyramid size", "--minimum_pyramid_size", minimum_pyramid_size),
         Parameter("Initialize with mask", "--initialize_with_mask/--no_initialize_with_mask", initialize_with_mask),
+        Parameter("Automatic start", "--auto_initialize/--no_auto_initialize", auto_initialize),
+        Parameter("Automatic tissue mask", "--auto_mask/--no_auto_mask", auto_mask),
+        Parameter("Linear pixel size", "--linear_pixel_size", linear_pixel_size),
+        Parameter("Non-linear pixel size", "--nonlinear_pixel_size", nonlinear_pixel_size),
         Parameter("Zoomed preview", "--zoom/--no_zoom", zoom),
         Parameter("Write images", "--write/--no_write", write_images),
         Parameter("Output format", "-f/--fmt", fmt),
@@ -844,6 +927,10 @@ def register_runner(
         max_registration_pixels=max_registration_pixels,
         minimum_pyramid_size=minimum_pyramid_size,
         initialize_with_mask=initialize_with_mask,
+        auto_initialize=auto_initialize,
+        auto_mask=auto_mask,
+        linear_pixel_size=linear_pixel_size,
+        nonlinear_pixel_size=nonlinear_pixel_size,
         zoom=zoom,
         write_images=write_images,
         fmt=fmt,
@@ -890,6 +977,10 @@ def _register(
     minimum_pyramid_size: int | None = None,
     initialize_with_mask: bool = False,
     zoom: bool = False,
+    auto_initialize: bool = False,
+    auto_mask: bool = False,
+    linear_pixel_size: float | None = None,
+    nonlinear_pixel_size: float | None = None,
 ) -> PathLike:
     from image2image_reg.workflows.elastix import ElastixReg
 
@@ -900,6 +991,10 @@ def _register(
         max_registration_pixels=max_registration_pixels,
         minimum_pyramid_size=minimum_pyramid_size,
         initialize_with_mask=initialize_with_mask,
+        auto_initialize=auto_initialize,
+        auto_mask=auto_mask,
+        linear_pixel_size=linear_pixel_size,
+        nonlinear_pixel_size=nonlinear_pixel_size,
     )
     obj.preview(zoom=zoom)
     if write_images:

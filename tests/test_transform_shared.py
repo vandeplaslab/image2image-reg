@@ -157,3 +157,16 @@ def test_resize_image_2d_matches_cv2_area_resize() -> None:
     np.testing.assert_array_equal(resized, cv2.resize(array, (40, 100), interpolation=cv2.INTER_AREA))
     assert resized.dtype == np.uint16
     assert resolution == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize("shape", [(300, 120), (120, 300), (2, 120, 300)])
+def test_resize_image_sitk_keeps_orientation(shape: tuple[int, ...]) -> None:
+    from image2image_reg.utils.preprocessing import resize_image
+
+    array = np.random.default_rng(0).integers(0, 255, shape, dtype=np.uint8)
+    resized, resolution = resize_image(sitk.GetImageFromArray(array), 0.5, max_size=100, as_sitk=True)
+    out_shape = sitk.GetArrayFromImage(resized).shape
+    # the longest side becomes 100 px and the aspect ratio (rows x columns) is kept
+    assert out_shape[-2:] == ((100, 40) if shape[-2] > shape[-1] else (40, 100))
+    assert out_shape[:-2] == shape[:-2]
+    assert resolution == pytest.approx(1.5)

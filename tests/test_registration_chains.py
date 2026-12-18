@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -149,6 +150,26 @@ def test_register_through_chain_composes_both_hops(tmp_path):
     a_to_b = obj.transformations["a"]["000-to-b"]
     b_to_c = obj.transformations["a"]["001-to-c"]
     assert obj.transformations["a"]["full-transform-seq"].n_transforms == a_to_b.n_transforms + b_to_c.n_transforms
+
+
+def test_reloaded_chain_keeps_every_hop(tmp_path):
+    """A registered chain is loaded with all its hops, so saving it again does not shorten the transformations."""
+    obj = ElastixReg(name="chain", output_dir=tmp_path, cache=False)
+    obj.add_modality("a", get_test_file("ellipse_moving.tiff"), preprocessing=Preprocessing.basic(flip="h"))
+    obj.add_modality("b", get_test_file("ellipse_target.tiff"), preprocessing=Preprocessing.basic())
+    obj.add_modality("c", get_test_file("ellipse_target.tiff"), preprocessing=Preprocessing.basic())
+    obj.add_registration_path("a", "c", "rigid", through="b")
+    obj.add_registration_path("b", "c", "rigid")
+    obj.register()
+    files = {path.name: path.read_text() for path in obj.transformations_dir.glob("*.json")}
+    assert list(json.loads(files["a_to_c_transformations.json"])) == ["initial-a-00", "000-to-b", "001-to-c"]
+
+    loaded = ElastixReg.from_path(obj.project_dir)
+    assert list(loaded.transformations["a"]) == list(obj.transformations["a"])
+    for key, transforms in obj.transformations["a"].items():
+        assert loaded.transformations["a"][key].n_transforms == transforms.n_transforms
+    loaded.save_transformations()
+    assert {path.name: path.read_text() for path in loaded.transformations_dir.glob("*.json")} == files
 
 
 def test_scale_to_uint8_range_clips_bright_outliers():

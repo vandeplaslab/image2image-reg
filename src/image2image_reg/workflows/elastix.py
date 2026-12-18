@@ -12,6 +12,7 @@ from math import isclose
 from pathlib import Path
 from warnings import warn
 
+import numpy as np
 from image2image_io.config import CONFIG
 from koyo.json import read_json_data, write_json_data
 from koyo.timer import MeasureTimer
@@ -38,6 +39,7 @@ from image2image_reg.workflows._base import Workflow
 
 if ty.TYPE_CHECKING:
     import SimpleITK as sitk
+    from numpy.typing import ArrayLike
 
     from image2image_reg.workflows.valis import ValisReg
     from image2image_reg.wrapper import ImageWrapper
@@ -63,6 +65,131 @@ def _spatial_frame(preprocessing: Preprocessing | None) -> dict[str, ty.Any]:
     if preprocessing.is_cropped():
         frame.update(preprocessing.model_dump(include={"crop_bbox", "crop_polygon"}))
     return frame
+
+
+def _is_pre_aligned(source: Preprocessing | None, target: Preprocessing | None) -> bool:
+    """Return whether the pre-processed images were overlaid by hand, so registration should start from there.
+
+    A translation or an affine matrix is only set to place one image on top of the other, while a rotation or a
+    flip on its own only fixes the orientation. Crops move the origin of an image, so the overlay only holds when
+    both images are cropped the same way (or not at all).
+
+    Parameters
+    ----------
+    source : Preprocessing, optional
+        Pre-processing of the image that is registered.
+    target : Preprocessing, optional
+        Pre-processing of the image that is registered to.
+    """
+
+    def _crop(preprocessing: Preprocessing | None) -> dict[str, ty.Any] | None:
+        if preprocessing is None or not preprocessing.is_cropped():
+            return None
+        return preprocessing.model_dump(include={"crop_bbox", "crop_polygon"})
+
+    overlaid = any(p is not None and (p.translate_x or p.translate_y or p.affine is not None) for p in (source, target))
+    return overlaid and _crop(source) == _crop(target)
+
+
+def _without_alignment(preprocessing: Preprocessing | None) -> Preprocessing | None:
+    """Return the pre-processing without the manual alignment that elastix can start from instead.
+
+    The translation, and an affine matrix that is not followed by a flip or a rotation, are the last steps applied to
+    an image. They can therefore be given to elastix as the initial transform, so the image is not resampled for them.
+
+    Parameters
+    ----------
+    preprocessing : Preprocessing, optional
+        Pre-processing of the image that is registered.
+
+    Returns
+    -------
+    Preprocessing, optional
+        Copy without the alignment, or None when the alignment has to stay in the image: there is none, or the image
+        is cropped or masked in the aligned frame.
+    """
+    if preprocessing is None or preprocessing.is_cropped():
+        return None
+    if preprocessing.is_masked() and not preprocessing.transform_mask:
+        return None
+    update: dict[str, ty.Any] = {}
+    if preprocessing.translate_x or preprocessing.translate_y:
+        update.update(translate_x=0, translate_y=0)
+    if preprocessing.affine is not None and not preprocessing.flip and not preprocessing.rotate_counter_clockwise:
+        update["affine"] = None
+    return preprocessing.model_copy(update=update) if update else None
+
+
+def _alignment_transforms(aligned: Preprocessing, deferred: Preprocessing, image: sitk.Image) -> list[dict]:
+    """Return the manual alignment that `_without_alignment` left out as elastix transforms.
+
+    Parameters
+    ----------
+    aligned : Preprocessing
+        Pre-processing with the manual alignment.
+    deferred : Preprocessing
+        The same pre-processing without the alignment, see `_without_alignment`.
+    image : sitk.Image
+        Image pre-processed with `deferred`.
+
+    Returns
+    -------
+    list of dict
+        Transforms from the target to the image, in the order they are applied.
+    """
+    from image2image_reg.elastix.transform_utils import affine_to_itk_affine, generate_rigid_translation_transform_alt
+
+    spacing = image.GetSpacing()[0]  # type: ignore[no-untyped-call]
+    transforms = []
+    if aligned.translate_x or aligned.translate_y:
+        transforms.append(
+            generate_rigid_translation_transform_alt(image, spacing, aligned.translate_x, aligned.translate_y)
+        )
+    if aligned.affine is not None and deferred.affine is None:
+        transforms.append(affine_to_itk_affine(aligned.affine, image.GetSize(), spacing, True))  # type: ignore[no-untyped-call]
+    return transforms
+
+
+def _validate_landmarks(landmarks: tuple[ArrayLike, ArrayLike] | None) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return paired landmarks as two (n, 2) arrays, raising when a transform cannot be fitted to them."""
+    from image2image_reg.fiducial import _fit_linear
+
+    if landmarks is None:
+        return None
+    target, source = (np.asarray(points, dtype=np.float64).reshape(-1, 2) for points in landmarks)
+    if len(target) != len(source):
+        raise ValueError(f"Landmarks must be paired, got {len(target)} target and {len(source)} source positions.")
+    if not (np.isfinite(target).all() and np.isfinite(source).all()):
+        raise ValueError("Landmark positions must be finite.")
+    # raises for too few, collinear or coincident landmarks
+    _fit_linear(target, source, "affine" if len(target) >= 3 else "similarity")
+    return target, source
+
+
+def _landmarks_to_physical(points: np.ndarray, wrapper: ImageWrapper) -> np.ndarray:
+    """Return XY pixel positions in an image as physical positions in its pre-processed image.
+
+    Parameters
+    ----------
+    points : np.ndarray
+        XY pixel positions, shape (n, 2), in the image of the modality.
+    wrapper : ImageWrapper
+        Pre-processed image of that modality.
+    """
+    points = points * wrapper.modality.pixel_size
+    to_image = _to_transform_sequence(wrapper.initial_transforms)
+    if to_image is None:
+        return points
+    # the initial transforms map the pre-processed image onto the image, as it is resampled with them
+    to_preprocessed = to_image.final_transform.GetInverse()
+    return np.array([to_preprocessed.TransformPoint(point) for point in points.tolist()])
+
+
+def _landmark_error(transforms: list[dict], landmarks: tuple[np.ndarray, np.ndarray]) -> float:
+    """Return the mean distance between target landmarks mapped by elastix transform maps and their source pairs."""
+    final_transform = TransformSequence([Transform(t) for t in transforms], [0] * len(transforms)).final_transform
+    mapped = np.array([final_transform.TransformPoint(point) for point in landmarks[0].tolist()])
+    return float(np.linalg.norm(mapped - landmarks[1], axis=1).mean())
 
 
 class ElastixReg(Workflow):
@@ -215,6 +342,8 @@ class ElastixReg(Workflow):
             func(f" {insert}{tee}Transformations: {edge['params']}")
             func(f" {insert}{tee}Registered: {edge['registered']}")
             func(f" {insert}{tee}Source preprocessing: {edge['source_preprocessing']}")
+            if edge.get("landmarks"):
+                func(f" {insert}{tee}Landmarks: {len(edge['landmarks'][0])} (weight {edge['landmark_weight']})")
             func(f" {insert}{elbow}Target preprocessing: {edge['target_preprocessing']}")
 
         self._print_summary_attachments_and_merge(func)
@@ -392,6 +521,7 @@ class ElastixReg(Workflow):
 
             # add registration paths
             for _key, edge in config["registration_paths"].items():
+                landmarks = edge.get("landmarks")
                 self.add_registration_path(
                     source=edge["source"],
                     target=edge["target"],
@@ -401,6 +531,8 @@ class ElastixReg(Workflow):
                         "source": edge.get("source_preprocessing"),
                         "target": edge.get("target_preprocessing"),
                     },
+                    landmarks=(landmarks["target"], landmarks["source"]) if landmarks else None,
+                    landmark_weight=landmarks.get("weight", 0.0) if landmarks else 0.0,
                 )
             logger.trace(f"Loaded registration paths in {timer(since_last=True)}")
 
@@ -471,13 +603,16 @@ class ElastixReg(Workflow):
             )
             self.original_size_transforms[target_wrapper.name] = target_wrapper.original_size_transform
 
-            source_modality = self.modalities[source]
-            source_wrapper = ImageWrapper(
-                source_modality, edge["source_preprocessing"], quick=True, quiet=True, on_error=on_error
-            )
-            source_wrapper.initial_transforms = source_wrapper.load_initial_transform(source_modality, self.cache_dir)
-
-            initial_transforms_seq = _to_transform_sequence(source_wrapper.initial_transforms)
+            # the transforms the source was resampled with are read from the registration itself: the cache only
+            # tells how the image would be pre-processed now
+            data = read_json_data(self.transformations_dir / transform_tag)
+            initial_transforms_seq = _to_transform_sequence([v for k, v in data.items() if "initial" in k])
+            # one registration per hop of the path, keyed as in the file so that it is saved back unchanged
+            hops = {
+                key: TransformSequence.from_list(value, [0] * len(value))
+                for key, value in ((k, v if isinstance(v, list) else [v]) for k, v in data.items())
+                if "initial" not in key
+            }
 
             transforms_partial_seq, transforms_full_seq = TransformSequence.read_partial_and_full(
                 self.transformations_dir / transform_tag,
@@ -491,7 +626,7 @@ class ElastixReg(Workflow):
         logger.trace(f"Restored previous transformation data for {source} - {target} in {timer()}")
         return {
             f"initial-{source}": initial_transforms_seq,
-            f"000-to-{target}": transforms_partial_seq,
+            **hops,
             "full-transform-seq": transforms_full_seq,
         }
 
@@ -627,11 +762,36 @@ class ElastixReg(Workflow):
         transform: str | Path | ty.Iterable[str | Path],
         through: str | None = None,
         preprocessing: dict | None = None,
+        landmarks: tuple[ArrayLike, ArrayLike] | None = None,
+        landmark_weight: float = 0.0,
     ) -> None:
         """Add a registration path between modalities.
 
         You can define registration from source to target or from source through 'through' to target. Each
         transform is either a `Registration` preset name or a path to an existing elastix parameter file.
+
+        Parameters
+        ----------
+        source : str
+            Modality that is registered.
+        target : str
+            Modality that is registered to.
+        transform : str, Path or iterable of those
+            Registration presets or elastix parameter files, in the order they are run.
+        through : str, optional
+            Modality the source is registered to first, which must have its own path to the target.
+        preprocessing : dict, optional
+            Pre-processing overrides of this registration, with "source" and "target" keys.
+        landmarks : tuple of array-like, optional
+            The same landmarks marked in both images: XY pixel positions, shape (n, 2), in the image the source is
+            registered to (`through` if given, otherwise `target`) and in the source image, e.g. as returned by
+            `load_landmarks`. The registration starts from the transform fitted to them instead of from a manual
+            translation or affine matrix of the source. The fit is rigid, similarity or affine: the most flexible
+            of those that the `transform` steps can still refine, as the positions are never exact. A rigid or
+            similarity fit cannot mirror, so flip a mirrored source in its pre-processing.
+        landmark_weight : float
+            Above zero, the landmarks also constrain every registration model: it is their pull as a fraction of
+            the pull of the image similarity. With the default of zero they only set the start.
         """
         if source not in self.modalities:
             raise ValueError(f"Source modality '{source}' does not exist.")
@@ -651,6 +811,9 @@ class ElastixReg(Workflow):
                 raise ValueError("Preprocessing must contain target key.")
             if "source" not in preprocessing:
                 raise ValueError("Preprocessing must contain source key.")
+        landmarks = _validate_landmarks(landmarks)
+        if landmark_weight < 0:
+            raise ValueError("Landmark weight cannot be negative.")
         # make sure  that registration methods are valid
         if isinstance(transform, (str, Path)):
             transform = [transform]
@@ -675,9 +838,9 @@ class ElastixReg(Workflow):
         # check whether the (source, target) pair already exists
         if self.has_registration_path(source, target, through):
             logger.warning(f"Registration path from '{source}' to '{target}' through '{through}' already exists.")
-            self.update_registration_path(source, target, transform, through, preprocessing)
+            self.update_registration_path(source, target, transform, through, preprocessing, landmarks, landmark_weight)
         else:
-            self._add_registration_node(source, target, through, transform, preprocessing)
+            self._add_registration_node(source, target, through, transform, preprocessing, landmarks, landmark_weight)
 
     def update_registration_path(
         self,
@@ -686,12 +849,14 @@ class ElastixReg(Workflow):
         transform: str | ty.Iterable[str],
         through: str | None = None,
         preprocessing: dict | None = None,
+        landmarks: tuple[ArrayLike, ArrayLike] | None = None,
+        landmark_weight: float = 0.0,
     ):
-        """Update registration path."""
+        """Update registration path, see `add_registration_path`. Landmarks that are not given again are removed."""
         if not self.has_registration_path(source, target, through):
             return
         self.remove_registration_path(source, target, through)
-        self.add_registration_path(source, target, transform, through, preprocessing)
+        self.add_registration_path(source, target, transform, through, preprocessing, landmarks, landmark_weight)
 
     def find_index_of_registration_path(self, source: str, target: str, through: str | None = None) -> int | None:
         """Remove a registration path."""
@@ -728,6 +893,8 @@ class ElastixReg(Workflow):
         through: str | None,
         transform: str | ty.Iterable[str],
         preprocessing: dict | None = None,
+        landmarks: tuple[np.ndarray, np.ndarray] | None = None,
+        landmark_weight: float = 0.0,
     ) -> None:
         """Add registration node."""
         # create the registration path
@@ -761,6 +928,8 @@ class ElastixReg(Workflow):
                 "transform_tag": None,
                 "source_preprocessing": source_preprocessing,
                 "target_preprocessing": target_preprocessing,
+                "landmarks": landmarks,
+                "landmark_weight": landmark_weight,
             },
         )
         self._create_transformation_paths(self.registration_paths)
@@ -801,6 +970,18 @@ class ElastixReg(Workflow):
                 if extended_path:
                     return extended_path
         return None
+
+    def _deferred_alignment(self, name: str, preprocessing: Preprocessing | None = None) -> Preprocessing | None:
+        """Return the pre-processing of a registered modality without its manual alignment, see `_without_alignment`.
+
+        None keeps the alignment in the image. That is also the case for a modality that others are registered to, as
+        their transforms end in its aligned frame.
+        """
+        if name not in self.registration_paths:
+            return None
+        if any(node["modalities"]["target"] == name for node in self.registration_nodes):
+            return None
+        return _without_alignment(preprocessing or self.modalities[name].preprocessing)
 
     def _preprocess_image(
         self,
@@ -847,13 +1028,35 @@ class ElastixReg(Workflow):
         max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
         minimum_pyramid_size: int | None = None,
         initialize_with_mask: bool = False,
+        initial_transform: list[dict] | None = None,
+        landmarks: tuple[np.ndarray, np.ndarray] | None = None,
+        landmark_weight: float = 0.0,
+        auto_initialize: bool = False,
+        auto_mask: bool = False,
+        linear_pixel_size: float | None = None,
+        nonlinear_pixel_size: float | None = None,
     ) -> tuple[TransformSequence, TransformSequence | None]:
-        """Co-register images."""
+        """Co-register images.
+
+        `initial_transform` is the manual alignment of the source that was left out of its pre-processing.
+        `landmarks` are physical positions in the pre-processed target and source image; without an initial
+        transform their fit is the start of the registration.
+        """
         from image2image_reg.elastix.registration_utils import (
             _prepare_reg_models,
             register_2d_images,
             sitk_pmap_to_dict,
         )
+
+        # a manual overlay (translation or affine) is the start of the registration
+        pre_aligned = _is_pre_aligned(
+            source_wrapper.preprocessing or source_wrapper.modality.preprocessing,
+            target_wrapper.preprocessing or target_wrapper.modality.preprocessing,
+        )
+        if landmarks is not None:
+            logger.info(f"Starting registration of {source_wrapper.name} from its landmarks.")
+        elif pre_aligned or initial_transform:
+            logger.info(f"Starting registration of {source_wrapper.name} from its manual pre-alignment.")
 
         with MeasureTimer() as timer:
             logger.trace(f"Co-registering {source_wrapper.name} to {target_wrapper.name} using {parameters}.")
@@ -867,9 +1070,26 @@ class ElastixReg(Workflow):
                 max_registration_pixels=None,
                 minimum_pyramid_size=minimum_pyramid_size,
                 initialize_with_mask=initialize_with_mask,
+                initial_transform=initial_transform,
+                pre_aligned=pre_aligned,
+                landmarks=landmarks,
+                landmark_weight=landmark_weight,
+                auto_initialize=auto_initialize,
+                auto_mask=auto_mask,
+                linear_pixel_size=linear_pixel_size,
+                nonlinear_pixel_size=nonlinear_pixel_size,
             )
             # convert transformation to something readable
             transforms = [sitk_pmap_to_dict(tf) for tf in transform]
+            if landmarks is not None:
+                # the fit of the landmarks is the first transform
+                n_start = len(initial_transform) if initial_transform else 1
+                logger.info(
+                    f"Landmarks of {target_wrapper.name} are on average"
+                    f" {_landmark_error(transforms[:n_start], landmarks):.2f} from their pairs in"
+                    f" {source_wrapper.name} at the start and {_landmark_error(transforms, landmarks):.2f} after"
+                    f" registration (physical units)."
+                )
             # check whether the source modality had any initial transforms
             initial_transforms_seq = _to_transform_sequence(source_wrapper.initial_transforms)
             # convert transformation data to transform sequence
@@ -982,7 +1202,7 @@ class ElastixReg(Workflow):
                 # TODO: allow extra pre-processing specification
                 self._preprocess_image(
                     modality,
-                    None,
+                    self._deferred_alignment(modality.name),
                     overwrite=overwrite,
                     quick=quick,
                     max_registration_pixels=max_registration_pixels,
@@ -997,6 +1217,10 @@ class ElastixReg(Workflow):
         max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
         minimum_pyramid_size: int | None = None,
         initialize_with_mask: bool = False,
+        auto_initialize: bool = False,
+        auto_mask: bool = False,
+        linear_pixel_size: float | None = None,
+        nonlinear_pixel_size: float | None = None,
     ) -> None:
         """Co-register images.
 
@@ -1016,6 +1240,28 @@ class ElastixReg(Workflow):
             Keep elastix's automatic initialization when the target has a mask. Elastix then maps the centre of the
             target mask onto the centre of the moving image (or of its mask). Off by default, which starts the first
             registration from the identity whenever the target has a mask.
+        auto_initialize : bool
+            Search for the rotation, mirroring and shift that overlay each source image on its target and start the
+            registration from it. Not used for a source with a manual alignment or landmarks.
+        auto_mask : bool
+            Restrict each registration to the tissue of its target image, when that has no mask.
+        linear_pixel_size : float, optional
+            Pixel size (in physical units, e.g. 2 um) at which rigid, similarity and affine models finish. Their
+            pyramids are then built from the image size and pixel size, see `register_2d_images`.
+        nonlinear_pixel_size : float, optional
+            The same for non-linear models (e.g. 8 um).
+
+        Notes
+        -----
+        An image that was translated (or given an affine matrix) during pre-processing is registered from that
+        manual alignment: elastix's automatic initialization is turned off and the linear stages use a shorter
+        pyramid, see `register_2d_images`. Where possible the alignment is given to elastix as the initial transform
+        and is the first transform of the registration, so the image is not resampled for it. It stays part of the
+        pre-processed image (and of its initial transforms) when the image is cropped, masked in the aligned frame or
+        the target of another registration.
+
+        A registration path with landmarks starts from the transform fitted to them instead, and is also constrained
+        by them when its landmark weight is above zero, see `add_registration_path`.
         """
         # TODO: add multi-core support
         self.set_logger()
@@ -1053,9 +1299,11 @@ class ElastixReg(Workflow):
             target_modality = deepcopy(self.modalities[target])
             target_preprocessing = edge["target_preprocessing"]
 
+            # a manual alignment of the source starts the registration instead of being resampled into its image
+            deferred = self._deferred_alignment(source, source_preprocessing)
             source_wrapper = self._preprocess_image(
                 source_modality,
-                source_preprocessing,
+                deferred or source_preprocessing,
                 max_registration_pixels=max_registration_pixels,
             )
             target_wrapper = self._preprocess_image(
@@ -1063,6 +1311,18 @@ class ElastixReg(Workflow):
                 target_preprocessing,
                 max_registration_pixels=max_registration_pixels,
             )
+            initial_transform = None
+            landmarks = edge.get("landmarks")
+            if landmarks is not None:
+                # landmarks replace a manual alignment: their fit between the registered images is the start
+                landmarks = (
+                    _landmarks_to_physical(landmarks[0], target_wrapper),
+                    _landmarks_to_physical(landmarks[1], source_wrapper),
+                )
+            elif deferred is not None:
+                initial_transform = _alignment_transforms(
+                    source_preprocessing or source_modality.preprocessing, deferred, source_wrapper.image
+                )
 
             # create registration directory
             registration_dir = self.progress_dir / f"{source}-{target}_reg_output"
@@ -1078,6 +1338,13 @@ class ElastixReg(Workflow):
                 max_registration_pixels=max_registration_pixels,
                 minimum_pyramid_size=minimum_pyramid_size,
                 initialize_with_mask=initialize_with_mask,
+                initial_transform=initial_transform,
+                landmarks=landmarks,
+                landmark_weight=edge.get("landmark_weight", 0.0),
+                auto_initialize=auto_initialize,
+                auto_mask=auto_mask,
+                linear_pixel_size=linear_pixel_size,
+                nonlinear_pixel_size=nonlinear_pixel_size,
             )
             edge["transforms"] = {"registration": registration, "initial": initial}
             edge["registered"] = True
@@ -2390,6 +2657,12 @@ class ElastixReg(Workflow):
                 "source_preprocessing": source_preprocessing,
                 "target_preprocessing": target_preprocessing,
             }
+            if edge.get("landmarks"):
+                registration_paths[f"reg_path_{index}"]["landmarks"] = {
+                    "target": edge["landmarks"][0].tolist(),
+                    "source": edge["landmarks"][1].tolist(),
+                    "weight": edge["landmark_weight"],
+                }
 
         # clean-up edges
         reg_graph_edges = []

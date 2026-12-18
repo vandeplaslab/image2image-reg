@@ -5,6 +5,8 @@ from __future__ import annotations
 import typing as ty
 
 if ty.TYPE_CHECKING:
+    import numpy as np
+
     from image2image_reg.elastix.transform_sequence import TransformSequence
     from image2image_reg.models import Preprocessing
 
@@ -35,6 +37,9 @@ class RegistrationNode(ty.TypedDict):
     transform_tag: str | None
     source_preprocessing: Preprocessing | None
     target_preprocessing: Preprocessing | None
+    # paired XY pixel positions in the (direct) target and in the source image
+    landmarks: tuple[np.ndarray, np.ndarray] | None
+    landmark_weight: float
 
 
 class SerializedRegistrationNode(ty.TypedDict):
@@ -46,6 +51,8 @@ class SerializedRegistrationNode(ty.TypedDict):
     reg_params: list[str]
     source_preprocessing: dict[str, ty.Any] | None
     target_preprocessing: dict[str, ty.Any] | None
+    # {"target": [[x, y], ...], "source": [[x, y], ...], "weight": float}
+    landmarks: ty.NotRequired[dict[str, ty.Any] | None]
 
 
 class SerializedRegisteredRegistrationNode(ty.TypedDict):
