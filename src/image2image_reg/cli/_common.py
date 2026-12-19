@@ -172,7 +172,7 @@ parallel_mode_ = click.option(
 project_path_single_ = click.option(
     "-p",
     "--project_dir",
-    help="Path to the WsiReg project directory. It usually ends in .i2reg extension.",
+    help="Path to the registration project directory.",
     type=click.Path(exists=True, resolve_path=True, file_okay=False, dir_okay=True),
     show_default=True,
     required=True,
@@ -180,7 +180,7 @@ project_path_single_ = click.option(
 project_path_multi_ = click.option(
     "-p",
     "--project_dir",
-    help="Path to the project directory. It usually ends in .i2reg extension.",
+    help="Path to the registration project directory.",
     type=click.UNPROCESSED,
     show_default=True,
     required=True,

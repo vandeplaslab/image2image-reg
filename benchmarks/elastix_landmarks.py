@@ -18,7 +18,8 @@ Every pair is registered with each configuration (see `CONFIGS`). With `--pertur
 rotated, mirrored and shifted by known amounts before it is registered, which measures how far from the correct
 overlap a registration can start. Perturbed images are read into memory, so use that option with images of modest
 size. The error is the distance between the registered target landmarks and the source landmarks, in the physical
-units of the pixel sizes.
+units of the pixel sizes. For comparison, `least_squares_affine_median` reports the median error of an affine
+transform fitted to the evaluation landmarks by least squares.
 
     uv run python benchmarks/elastix_landmarks.py manifest.json output --perturb --repeats 3
 """
@@ -149,9 +150,9 @@ def main() -> None:
             pair[key] = args.manifest.parent / pair[key]
         target_px, source_px = load_landmarks(pair["landmarks"])
         target = target_px * pair["target_pixel_size"]
-        # a linear registration cannot do better than the affine fit of the landmarks
-        fit = estimate_transform("affine", target, source_px * pair["source_pixel_size"])
-        ideal = float(np.median(np.linalg.norm(fit(target) - source_px * pair["source_pixel_size"], axis=1)))
+        source = source_px * pair["source_pixel_size"]
+        fit = estimate_transform("affine", target, source)
+        least_squares_affine_median = float(np.median(np.linalg.norm(fit(target) - source, axis=1)))
 
         cases = {"original": (pair["source"], source_px)}
         if args.perturb:
@@ -168,7 +169,13 @@ def main() -> None:
             source = points * pair["source_pixel_size"]
             for config in args.configs:
                 for repeat in range(args.repeats):
-                    row = {"pair": pair["name"], "case": case, "config": config, "repeat": repeat, "ideal": ideal}
+                    row = {
+                        "pair": pair["name"],
+                        "case": case,
+                        "config": config,
+                        "repeat": repeat,
+                        "least_squares_affine_median": least_squares_affine_median,
+                    }
                     started = perf_counter()
                     try:
                         project = args.output / "projects" / f"{pair['name']}-{case}-{config}-{repeat}"

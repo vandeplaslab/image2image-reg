@@ -53,6 +53,7 @@ class Workflow:
     CONFIG_NAME: str
     REGISTERED_CONFIG_NAME: str | None = None
     EXTENSION: str
+    LEGACY_EXTENSIONS: tuple[str, ...] = ()
 
     log_file: Path | None = None
     _name: str | None = None
@@ -72,18 +73,18 @@ class Workflow:
         if project_dir:
             project_dir = Path(project_dir)
             if not project_dir.exists():
-                project_dir = project_dir.with_suffix(self.EXTENSION)
+                project_dir = self._with_project_extension(project_dir)
             self.project_dir = project_dir.resolve()
-            name = self.project_dir.stem
+            self.name = self.project_dir.stem
         else:
             if name is None:
                 raise ValueError("Name must be provided.")
             if output_dir is None:
                 raise ValueError("Output directory must be provided.")
-            self.project_dir = (Path(output_dir) / self.format_project_name(name)).with_suffix(self.EXTENSION).resolve()
-        if self.project_dir.suffix != self.EXTENSION:
+            self.project_dir = self._with_project_extension(Path(output_dir) / name).resolve()
+            self.name = self.format_project_name(name)
+        if self.project_dir.suffix not in self.project_extensions():
             logger.warning(f"Project directory '{self.project_dir}' does not have the correct extension but that's ok.")
-        self.name = self.format_project_name(name)
         self.cache_images = cache
         self.merge_images = merge
 
@@ -135,7 +136,7 @@ class Workflow:
         if not path.is_dir():
             raise ValueError("Path is not a directory.")
         config_path = path / cls.CONFIG_NAME
-        if path.suffix != cls.EXTENSION and not config_path.exists():
+        if path.suffix not in cls.project_extensions() and not config_path.exists():
             raise ValueError(f"Path is not a valid {cls.__name__} project.")
 
         with MeasureTimer() as timer:
@@ -286,10 +287,22 @@ class Workflow:
         raise NotImplementedError("Must implement method")
 
     @classmethod
+    def project_extensions(cls) -> tuple[str, ...]:
+        """Return the default project directory extension followed by legacy extensions."""
+        return (cls.EXTENSION, *cls.LEGACY_EXTENSIONS)
+
+    @classmethod
+    def _with_project_extension(cls, path: Path) -> Path:
+        if path.suffix in cls.project_extensions():
+            return path
+        return path.with_suffix(cls.EXTENSION)
+
+    @classmethod
     def format_project_name(cls, name: str) -> str:
         """Format project name so that it's properly formatted."""
-        if cls.EXTENSION in name:
-            name = name.replace(cls.EXTENSION, "")
+        for extension in cls.project_extensions():
+            if name.endswith(extension):
+                return name.removesuffix(extension)
         return name
 
     @property
@@ -317,12 +330,14 @@ class Workflow:
 
     @output_dir.setter
     def output_dir(self, value: PathLike) -> None:
-        value = (Path(value) / self.name).with_suffix(self.EXTENSION).resolve()
-        if self.project_dir == value:
-            return
+        path = Path(value) / self.name
+        if path.name == self.project_dir.stem and self.project_dir.suffix in self.project_extensions():
+            path = path.with_name(self.project_dir.name)
+        else:
+            path = self._with_project_extension(path)
         # if self.project_dir.exists():
         #     raise ValueError("Project directory already exists - cannot edit project name.")
-        self.project_dir = value
+        self.project_dir = path.resolve()
 
     @property
     def log_dir(self) -> Path:
@@ -1014,7 +1029,7 @@ class Workflow:
         from koyo.json import read_json_data
 
         path = Path(path)
-        if path.is_dir() and path.suffix == cls.EXTENSION:
+        if path.is_dir() and path.suffix in cls.project_extensions():
             path = path / cls.CONFIG_NAME
         elif path.is_file() and path.name == cls.CONFIG_NAME:
             path = path.parent / cls.CONFIG_NAME
@@ -1028,7 +1043,7 @@ class Workflow:
         from koyo.json import write_json_data
 
         path = Path(path)
-        if path.is_dir() and path.suffix == cls.EXTENSION:
+        if path.is_dir() and path.suffix in cls.project_extensions():
             path = path / cls.CONFIG_NAME
         elif path.is_file() and path.name == cls.CONFIG_NAME:
             path = path.parent / cls.CONFIG_NAME

@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import itk
@@ -9,7 +10,8 @@ import numpy as np
 import pytest
 import SimpleITK as sitk
 
-from image2image_reg.elastix.registration import _elx_lineparser
+from image2image_reg.constants import DEFAULT_MINIMUM_PYRAMID_SIZE
+from image2image_reg.elastix.registration import Registration, _elx_lineparser
 from image2image_reg.elastix.registration_utils import register_2d_images
 from image2image_reg.elastix.transform_sequence import Transform, TransformSequence
 from image2image_reg.elastix.transformation_map import BASE_TRANSLATION_TRANSFORM
@@ -412,12 +414,14 @@ def test_register_2d_images_preserves_moving_fixed_direction_with_cap(tmp_path):
     source_image, target_image = _make_translated_registration_images()
     parameters = _translation_registration_parameters()
 
+    # Keep both configured resolutions in each run so only the pixel cap differs.
     uncapped = register_2d_images(
         _make_registration_wrapper("source", source_image),
         _make_registration_wrapper("target", target_image),
         [parameters],
         tmp_path / "uncapped",
         max_registration_pixels=0,
+        minimum_pyramid_size=1,
     )
     capped = register_2d_images(
         _make_registration_wrapper("source", source_image),
@@ -425,6 +429,7 @@ def test_register_2d_images_preserves_moving_fixed_direction_with_cap(tmp_path):
         [parameters],
         tmp_path / "capped",
         max_registration_pixels=1_000,
+        minimum_pyramid_size=1,
     )
 
     uncapped_translation = _translation_from_transform(uncapped[-1])
@@ -468,3 +473,166 @@ def test_coregister_images_keeps_source_as_moving_and_target_as_fixed(tmp_path):
     assert register.call_args.args[:2] == (source, target)
     assert register.call_args.kwargs["max_registration_pixels"] is None
     assert register.call_args.kwargs["pre_aligned"] is False
+
+
+def _maps_sent_to_elastix(
+    tmp_path: Path, size: tuple[int, int], names: list[str], **kwargs
+) -> list[dict[str, list[str]]]:
+    """Return the parameter maps that `register_2d_images` gives elastix for images of `size` pixels of 2 um."""
+    image = SimpleNamespace(
+        GetSize=lambda: size,
+        GetSpacing=lambda: (2.0, 2.0),
+        GetOrigin=lambda: (0.0, 0.0),
+        GetDirection=lambda: (1.0, 0.0, 0.0, 1.0),
+        GetPixelID=lambda: sitk.sitkUInt8,
+    )
+    wrapper = SimpleNamespace(image=image, mask=None, release_image_data=lambda: None)
+    parameter_object = MagicMock()
+    with (
+        patch("image2image_reg.elastix.registration_utils.sitk_image_to_itk_image"),
+        patch("image2image_reg.elastix.registration_utils.itk") as itk_mock,
+    ):
+        itk_mock.ParameterObject.New.return_value = parameter_object
+        registrar = itk_mock.ElastixRegistrationMethod.New.return_value
+        registrar.GetTransformParameterObject.return_value.GetNumberOfParameterMaps.return_value = 0
+        reg_params = [deepcopy(dict(Registration[name].value)) for name in names]
+        register_2d_images(wrapper, wrapper, reg_params, tmp_path, max_registration_pixels=0, **kwargs)
+    return [call.args[0] for call in parameter_object.AddParameterMap.call_args_list]
+
+
+def _changed(pmap: dict[str, list[str]], name: str) -> set[str]:
+    """Return the keys in which a parameter map differs from a preset."""
+    preset = Registration[name].value
+    return {key for key in {*pmap, *preset} if pmap.get(key) != preset.get(key)}
+
+
+def test_large_images_get_the_preset_maps(tmp_path):
+    # the coarsest of the ten preset levels is exactly as large as the limit
+    side = DEFAULT_MINIMUM_PYRAMID_SIZE * 2**9
+    rigid, affine, nl = _maps_sent_to_elastix(tmp_path, (side, side + 100), ["rigid", "affine", "nl"])
+
+    assert rigid == Registration["rigid"].value
+    assert affine == {**Registration["affine"].value, "AutomaticTransformInitialization": ["false"]}
+    assert nl == Registration["nl"].value
+
+
+def test_small_images_drop_coarse_levels(tmp_path):
+    assert DEFAULT_MINIMUM_PYRAMID_SIZE == 16
+    # 800 / 2**5 = 25 pixels on the coarsest level kept, 12.5 on the next one
+    rigid, nl = _maps_sent_to_elastix(tmp_path, (1000, 800), ["rigid", "nl"])
+
+    assert rigid["NumberOfResolutions"] == ["6"]
+    # one pixel of each level, as the large preset steps belong to the dropped levels
+    assert rigid["MaximumStepLength"] == ["64.0", "32.0", "16.0", "8.0", "4.0", "2.0"]
+    assert _changed(rigid, "rigid") == {"NumberOfResolutions", "MaximumStepLength"}
+
+    assert nl["NumberOfResolutions"] == ["6"]
+    assert nl["GridSpacingSchedule"] == Registration["nl"].value["GridSpacingSchedule"][-12:]
+    # elastix's default step length (one pixel of the image) is used instead of the whole-slide steps
+    assert "MaximumStepLength" not in nl
+    assert _changed(nl, "nl") == {"NumberOfResolutions", "GridSpacingSchedule", "MaximumStepLength"}
+
+
+def test_minimum_pyramid_size_overrides_the_limit(tmp_path):
+    (rigid,) = _maps_sent_to_elastix(tmp_path / "64", (1000, 800), ["rigid"], minimum_pyramid_size=64)
+    assert rigid["NumberOfResolutions"] == ["4"]
+    assert rigid["MaximumStepLength"] == ["16.0", "8.0", "4.0", "2.0"]
+
+    # a limit of one pixel keeps the whole preset pyramid of an image that is at least 512 pixels wide
+    (rigid,) = _maps_sent_to_elastix(tmp_path / "1", (1000, 800), ["rigid"], minimum_pyramid_size=1)
+    assert rigid == Registration["rigid"].value
+
+
+def test_shortened_custom_pyramid_keeps_image_similarity(tmp_path: Path) -> None:
+    yy, xx = np.mgrid[:28, :28]
+    target = (
+        220 * np.exp(-((xx - 9) ** 2 + (yy - 8) ** 2) / 20) + 60 * np.exp(-((xx - 17) ** 2 + (yy - 22) ** 2) / 10)
+    ).astype(np.uint8)
+    source = np.roll(target, (2, 1), axis=(0, 1))
+    settings = {
+        **Registration.nl.value,
+        "Registration": ["MultiMetricMultiResolutionRegistration"],
+        "Metric": ["AdvancedMeanSquares", "TransformBendingEnergyPenalty"],
+        "Metric0Weight": ["0.95", "0.9"],
+        "Metric1Weight": ["0.05", "0.1"],
+        "NumberOfResolutions": ["2"],
+        "GridSpacingSchedule": ["2", "2", "1", "1"],
+        "ImageSampler": ["Full"],
+        "NewSamplesEveryIteration": ["false"],
+        "MaximumNumberOfIterations": ["0", "25"],
+    }
+    moving = _make_registration_wrapper("source", source)
+    fixed = _make_registration_wrapper("target", target)
+    moving.image.SetSpacing((10.0, 10.0))
+    fixed.image.SetSpacing((10.0, 10.0))
+    transforms = register_2d_images(moving, fixed, [settings], tmp_path)
+    transform = TransformSequence.from_list(transforms).final_transform
+    error = np.linalg.norm(np.asarray(transform.TransformPoint((90.0, 80.0))) - (100, 100))
+    assert error < 10
+
+
+def test_shortened_custom_pyramid_checks_sample_count_at_fine_level(tmp_path: Path) -> None:
+    yy, xx = np.mgrid[:30, :64]
+    target = (
+        240 * np.exp(-((xx - 22) ** 2 + (yy - 18) ** 2) / 35) + 180 * np.exp(-((xx - 61) ** 2 + (yy - 6) ** 2) / 90)
+    ).astype(np.uint8)
+    moving = _make_registration_wrapper("source", target[:, :48].copy())
+    fixed = _make_registration_wrapper("target", target)
+    # A target mask keeps the start at identity. The moving image covers only part of the target.
+    fixed.mask = sitk.GetImageFromArray(np.ones_like(target))
+    settings = {
+        **Registration.rigid_test.value,
+        "NumberOfResolutions": ["2"],
+        "MaximumNumberOfIterations": ["0", "1"],
+        "ImageSampler": ["Full"],
+        "ErodeMask": ["false"],
+        "RequiredRatioOfValidSamples": ["1.0"],
+        "CheckNumberOfSamples": ["false", "true"],
+    }
+
+    with pytest.raises(RuntimeError, match="Internal elastix error"):
+        register_2d_images(moving, fixed, [settings], tmp_path)
+
+    log = (tmp_path / "elastix.log").read_text()
+    assert "Resolution: 0" in log
+    assert "Resolution: 1" not in log
+    assert "Too many samples map outside moving image buffer" in log
+
+
+@pytest.mark.parametrize("option", ["linear_pixel_size", "nonlinear_pixel_size"])
+@pytest.mark.parametrize("narrow_image", ["source", "target"])
+def test_working_pixel_size_must_fit_both_images(tmp_path: Path, option: str, narrow_image: str) -> None:
+    arrays = {
+        name: np.zeros((96 if name == narrow_image else 160, 200), dtype=np.uint8) for name in ("source", "target")
+    }
+    name = "rigid" if option == "linear_pixel_size" else "nl"
+    with pytest.raises(ValueError, match=rf"128.*{narrow_image}.*96"):
+        register_2d_images(
+            _make_registration_wrapper("source", arrays["source"]),
+            _make_registration_wrapper("target", arrays["target"]),
+            [dict(Registration[name].value)],
+            tmp_path,
+            **{option: 128.0},
+        )
+
+
+@pytest.mark.parametrize("names", [["nl"], ["rigid", "affine"], ["rigid", "nl"]], ids="+".join)
+def test_small_image_registers(tmp_path, names):
+    # elastix could fail on the levels of a few pixels of the preset pyramid of a small image
+    rng = np.random.default_rng(0)
+    yy, xx = np.mgrid[0:300, 0:360]
+    blobs = np.zeros((300, 360), np.float32)
+    for _ in range(25):
+        cy, cx, r = rng.uniform(30, 270), rng.uniform(30, 330), rng.uniform(5, 16)
+        blobs += np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * r * r))
+    target = (255 * blobs / blobs.max()).astype(np.uint8)
+    source = np.roll(target, (6, -9), axis=(0, 1))
+
+    for repeat in range(3):
+        transforms = register_2d_images(
+            _make_registration_wrapper("source", source),
+            _make_registration_wrapper("target", target),
+            [deepcopy(dict(Registration[name].value)) for name in names],
+            tmp_path / str(repeat),
+        )
+        assert len(transforms) == len(names)

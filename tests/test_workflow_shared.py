@@ -100,6 +100,26 @@ def test_save_registered_and_auto_filenames(tmp_path, images):
     assert auto.exists()
 
 
+@pytest.mark.parametrize("suffix", [".elastix", ".wsireg"])
+def test_project_directory_round_trip(tmp_path: Path, suffix: str) -> None:
+    """Read, update and save projects in both supported folder formats."""
+    project_dir = tmp_path / f"sample.v1{suffix}"
+    project = ElastixReg(project_dir=project_dir)
+    assert project.project_dir == project_dir
+    assert project.name == "sample.v1"
+    config_path = project.save()
+
+    config = ElastixReg.read_config(project_dir)
+    config["pairwise"] = True
+    ElastixReg.write_config(project_dir, config)
+
+    loaded = ElastixReg.from_path(project_dir)
+    assert loaded.pairwise
+    loaded.output_dir = tmp_path
+    assert loaded.save() == config_path
+    assert set(tmp_path.iterdir()) == {project_dir}
+
+
 def test_empty_attachment_and_merge_config_is_none(tmp_path, images):
     obj = _make_project(tmp_path, images)
     obj.merge_images = False

@@ -61,7 +61,7 @@ from image2image_reg.cli._common import (
     write_not_registered_,
     write_registered_,
 )
-from image2image_reg.constants import DEFAULT_MAX_REGISTRATION_PIXELS
+from image2image_reg.constants import DEFAULT_MAX_REGISTRATION_PIXELS, DEFAULT_MINIMUM_PYRAMID_SIZE
 from image2image_reg.elastix.registration_map import AVAILABLE_REGISTRATIONS
 from image2image_reg.enums import PreprocessingOptionsWithNone, WriterMode
 
@@ -170,7 +170,10 @@ def elastix() -> None:
 @output_dir_
 @elastix.command("new", help_group="Project")
 def new_cmd(output_dir: str, name: str, cache: bool, merge: bool) -> None:
-    """Create a new project."""
+    """Create a project in an .elastix directory by default.
+
+    To create a legacy project directory, end the name in .wsireg.
+    """
     new_runner(output_dir, name, cache, merge)
 
 
@@ -781,7 +784,8 @@ def _preprocess(path: PathLike, n_parallel: int, overwrite: bool = False) -> Pat
 )
 @click.option(
     "--minimum_pyramid_size",
-    help="Drop coarse pyramid levels whose smallest side would be below this many pixels. Off by default.",
+    help="Drop coarse pyramid levels whose smallest side would be below this many pixels, as elastix can fail on"
+    f" levels of a few pixels. Defaults to {DEFAULT_MINIMUM_PYRAMID_SIZE}; 1 keeps (nearly) every level.",
     type=click.IntRange(min=1),
     default=None,
     show_default=True,
@@ -996,7 +1000,7 @@ def _register(
         linear_pixel_size=linear_pixel_size,
         nonlinear_pixel_size=nonlinear_pixel_size,
     )
-    obj.preview(zoom=zoom)
+    obj.preview(zoom=zoom, overwrite=overwrite)
     if write_images:
         obj.write(
             fmt=fmt,

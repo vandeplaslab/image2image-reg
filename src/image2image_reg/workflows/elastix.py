@@ -150,19 +150,16 @@ def _alignment_transforms(aligned: Preprocessing, deferred: Preprocessing, image
     return transforms
 
 
-def _validate_landmarks(landmarks: tuple[ArrayLike, ArrayLike] | None) -> tuple[np.ndarray, np.ndarray] | None:
+def _validate_landmarks(landmarks: tuple[ArrayLike, ArrayLike], reg_params: list[str]) -> tuple[np.ndarray, np.ndarray]:
     """Return paired landmarks as two (n, 2) arrays, raising when a transform cannot be fitted to them."""
-    from image2image_reg.fiducial import _fit_linear
+    from image2image_reg.elastix.registration_utils import _landmark_model, _prepare_reg_models, landmark_transform
 
-    if landmarks is None:
-        return None
     target, source = (np.asarray(points, dtype=np.float64).reshape(-1, 2) for points in landmarks)
     if len(target) != len(source):
         raise ValueError(f"Landmarks must be paired, got {len(target)} target and {len(source)} source positions.")
     if not (np.isfinite(target).all() and np.isfinite(source).all()):
         raise ValueError("Landmark positions must be finite.")
-    # raises for too few, collinear or coincident landmarks
-    _fit_linear(target, source, "affine" if len(target) >= 3 else "similarity")
+    landmark_transform(target, source, model=_landmark_model(_prepare_reg_models(reg_params)))
     return target, source
 
 
@@ -192,12 +189,22 @@ def _landmark_error(transforms: list[dict], landmarks: tuple[np.ndarray, np.ndar
     return float(np.linalg.norm(mapped - landmarks[1], axis=1).mean())
 
 
+def _landmark_config(node: RegistrationNode) -> dict[str, ty.Any] | None:
+    """Return the landmark settings as stored in the project configuration."""
+    landmarks = node.get("landmarks")
+    if landmarks is None:
+        return None
+    target, source = landmarks
+    return {"target": target.tolist(), "source": source.tolist(), "weight": node["landmark_weight"]}
+
+
 class ElastixReg(Workflow):
     """Whole slide registration utilizing WsiReg approach of graph based registration."""
 
     CONFIG_NAME = "project.config.json"
     REGISTERED_CONFIG_NAME = "registered-project.config.json"
-    EXTENSION = ".wsireg"
+    EXTENSION = ".elastix"
+    LEGACY_EXTENSIONS = (".wsireg",)
 
     log_file: Path | None = None
     _name: str | None = None
@@ -540,12 +547,28 @@ class ElastixReg(Workflow):
             if not quick and (self.project_dir / self.REGISTERED_CONFIG_NAME).exists():
                 registered_config: ElastixRegConfig = read_json_data(self.project_dir / self.REGISTERED_CONFIG_NAME)
                 logger.trace(f"Loading registered configuration from {self.REGISTERED_CONFIG_NAME}.")
+                previous_landmarks = {
+                    path["source"]: {"weight": 0.0, **landmarks}
+                    for path in (registered_config.get("registration_paths") or {}).values()
+                    if (landmarks := path.get("landmarks"))
+                }
+                current_landmarks = {
+                    node["modalities"]["source"]: _landmark_config(node) for node in self.registration_nodes
+                }
+                changed_sources = {
+                    source
+                    for source in previous_landmarks.keys() | current_landmarks.keys()
+                    if previous_landmarks.get(source) != current_landmarks.get(source)
+                }
+                stale_paths = self._paths_using_sources(changed_sources)
                 # load transformation data from file
                 transformations = {}
-                for registered_edge in registered_config["registration_graph_edges"]:
+                for registered_edge in registered_config["registration_graph_edges"] or []:
                     source = registered_edge["modalities"]["source"]
                     if source not in self.registration_paths:
                         logger.warning(f"Could not find registration path for '{source}'.")
+                        continue
+                    if source in stale_paths or not registered_edge.get("registered", True):
                         continue
                     target = self.registration_paths[source][-1]
                     transforms_seq = self._load_registered_transform(
@@ -727,6 +750,13 @@ class ElastixReg(Workflow):
         if update_registered_config and path.exists():
             registered_config = read_json_data(path)
             config = self._get_config(registered=False)
+            # Keep the registration settings used by the saved transforms, even if the setup has since changed.
+            registered_paths = registered_config.get("registration_paths") or {}
+            for reg_path in registered_paths.values():
+                for key in ("source", "target", "through"):
+                    if reg_path.get(key) in mapping:
+                        reg_path[key] = mapping[reg_path[key]]
+            config["registration_paths"] = registered_paths
             for edge in registered_config.get("registration_graph_edges") or []:
                 for key in ("source", "target"):
                     edge["modalities"][key] = mapping.get(edge["modalities"][key], edge["modalities"][key])
@@ -811,7 +841,6 @@ class ElastixReg(Workflow):
                 raise ValueError("Preprocessing must contain target key.")
             if "source" not in preprocessing:
                 raise ValueError("Preprocessing must contain source key.")
-        landmarks = _validate_landmarks(landmarks)
         if landmark_weight < 0:
             raise ValueError("Landmark weight cannot be negative.")
         # make sure  that registration methods are valid
@@ -833,29 +862,28 @@ class ElastixReg(Workflow):
                     ) from None
                 transform_ = str(Path(transform_).absolute())
             validated.append(transform_)
-        transform = validated
+        validated_landmarks = _validate_landmarks(landmarks, validated) if landmarks is not None else None
 
         # check whether the (source, target) pair already exists
         if self.has_registration_path(source, target, through):
             logger.warning(f"Registration path from '{source}' to '{target}' through '{through}' already exists.")
-            self.update_registration_path(source, target, transform, through, preprocessing, landmarks, landmark_weight)
-        else:
-            self._add_registration_node(source, target, through, transform, preprocessing, landmarks, landmark_weight)
+        self._add_registration_node(
+            source, target, through, validated, preprocessing, validated_landmarks, landmark_weight
+        )
 
     def update_registration_path(
         self,
         source: str,
         target: str,
-        transform: str | ty.Iterable[str],
+        transform: str | Path | ty.Iterable[str | Path],
         through: str | None = None,
         preprocessing: dict | None = None,
         landmarks: tuple[ArrayLike, ArrayLike] | None = None,
         landmark_weight: float = 0.0,
-    ):
+    ) -> None:
         """Update registration path, see `add_registration_path`. Landmarks that are not given again are removed."""
         if not self.has_registration_path(source, target, through):
             return
-        self.remove_registration_path(source, target, through)
         self.add_registration_path(source, target, transform, through, preprocessing, landmarks, landmark_weight)
 
     def find_index_of_registration_path(self, source: str, target: str, through: str | None = None) -> int | None:
@@ -874,6 +902,8 @@ class ElastixReg(Workflow):
         """Remove a registration path."""
         index = self.find_index_of_registration_path(source, target, through)
         if index is not None:
+            if _landmark_config(self.registration_nodes[index]) is not None:
+                self._invalidate_landmark_paths(source)
             self.registration_nodes.pop(index)
             logger.trace(f"Removed registration path from '{source}' to '{target}' through '{through}'.")
         if source in self.registration_paths:
@@ -897,11 +927,6 @@ class ElastixReg(Workflow):
         landmark_weight: float = 0.0,
     ) -> None:
         """Add registration node."""
-        # create the registration path
-        self.registration_paths[source] = [target] if not through else [through, target]
-        # a source has a single registration path, so drop the node of any previous path from it
-        self.registration_nodes[:] = [n for n in self.registration_nodes if n["modalities"]["source"] != source]
-
         # setup override pre-processing
         source_preprocessing, target_preprocessing = None, None
         if preprocessing:
@@ -918,22 +943,41 @@ class ElastixReg(Workflow):
         if isinstance(transform, str):
             transform = [transform]
 
-        # create graph edges
-        self.registration_nodes.append(
-            {
-                "modalities": {"source": source, "target": through or target},
-                "params": transform,
-                "registered": False,
-                "transforms": None,
-                "transform_tag": None,
-                "source_preprocessing": source_preprocessing,
-                "target_preprocessing": target_preprocessing,
-                "landmarks": landmarks,
-                "landmark_weight": landmark_weight,
-            },
-        )
+        node: RegistrationNode = {
+            "modalities": {"source": source, "target": through or target},
+            "params": list(transform),
+            "registered": False,
+            "transforms": None,
+            "transform_tag": None,
+            "source_preprocessing": source_preprocessing,
+            "target_preprocessing": target_preprocessing,
+            "landmarks": landmarks,
+            "landmark_weight": landmark_weight,
+        }
+        previous = next((edge for edge in self.registration_nodes if edge["modalities"]["source"] == source), None)
+        if previous is not None and _landmark_config(previous) != _landmark_config(node):
+            self._invalidate_landmark_paths(source)
+        self.registration_paths[source] = [target] if not through else [through, target]
+        # A source has a single registration path.
+        self.registration_nodes[:] = [edge for edge in self.registration_nodes if edge is not previous]
+        self.registration_nodes.append(node)
         self._create_transformation_paths(self.registration_paths)
         logger.trace(f"Added registration path from '{source}' to '{target}' through '{through}'.")
+
+    def _paths_using_sources(self, sources: set[str]) -> set[str]:
+        """Return the sources of paths that use any of the given registration hops."""
+        return {
+            source for source, hops in self.transform_path_map.items() if any(hop["source"] in sources for hop in hops)
+        }
+
+    def _invalidate_landmark_paths(self, source: str) -> None:
+        """Discard registration results that depend on the edited landmark settings."""
+        stale_paths = self._paths_using_sources({source})
+        for node in self.registration_nodes:
+            name = node["modalities"]["source"]
+            if name in stale_paths:
+                node.update(registered=False, transforms=None, transform_tag=None)
+                self.transformations.pop(name, None)
 
     def _create_transformation_paths(self, registration_paths: dict[str, list[str]]) -> None:
         """Create the path for each registration."""
@@ -1235,7 +1279,8 @@ class ElastixReg(Workflow):
         max_registration_pixels : int, optional
             Maximum pixels per registration input. Values less than one disable this cap.
         minimum_pyramid_size : int, optional
-            Drop coarse pyramid levels whose smallest side would be below this size.
+            Drop coarse pyramid levels whose smallest side would be below this many pixels, see
+            `register_2d_images`. By default `DEFAULT_MINIMUM_PYRAMID_SIZE`; 1 keeps (nearly) every level.
         initialize_with_mask : bool
             Keep elastix's automatic initialization when the target has a mask. Elastix then maps the centre of the
             target mask onto the centre of the moving image (or of its mask). Off by default, which starts the first
@@ -1472,6 +1517,18 @@ class ElastixReg(Workflow):
                 )
         return out
 
+    def _registration_output_is_current(self, path: Path) -> bool:
+        """Check that an output exists and is at least as recent as the saved registration."""
+        try:
+            output_mtime = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            return False
+        try:
+            registration_mtime = (self.project_dir / self.REGISTERED_CONFIG_NAME).stat().st_mtime_ns
+        except FileNotFoundError:
+            return True
+        return output_mtime >= registration_mtime
+
     def preview(
         self,
         pyramid: int = -1,
@@ -1489,7 +1546,7 @@ class ElastixReg(Workflow):
         pyramid : int
             Pyramid level of the low-resolution overview images.
         overwrite : bool
-            Overwrite existing preview images.
+            Overwrite preview images even if they are current for the saved registration.
         zoom : bool
             Also export full-resolution zoomed-in crops of each registration path to `Overlap/zoom`.
         n_zoom : int
@@ -1520,6 +1577,10 @@ class ElastixReg(Workflow):
 
         # let's iterate through all registration paths
         logger.trace(f"Generating overlap images at pyramid level of {pyramid}")
+        all_path = self.overlap_dir / "overlap_all.png"
+        # When refreshing an aggregate, include every path, even if some previews were already refreshed.
+        if len(self.registration_paths) > 1 and all_path.exists():
+            overwrite = overwrite or not self._registration_output_is_current(all_path)
         images_from_all = []
         name_to_gray = {}
         for source, _target_pair in self.registration_paths.items():
@@ -1531,7 +1592,7 @@ class ElastixReg(Workflow):
         # export gray-scale images
         for name, grey in name_to_gray.items():
             path = self.overlap_dir / f"grey_{name}.png"
-            if path.exists() and not overwrite:
+            if not overwrite and self._registration_output_is_current(path):
                 continue
             save_gray(path, grey, multiplier=1)
             logger.trace(f"Saved greyscale image to '{path}'.")
@@ -1541,9 +1602,8 @@ class ElastixReg(Workflow):
             return
         try:
             overlap, _ = create_overlap_img(images_from_all)
-            path = self.overlap_dir / "overlap_all.png"
-            save_rgb(path, overlap)
-            logger.trace(f"Saved overlap image to '{path}'.")
+            save_rgb(all_path, overlap)
+            logger.trace(f"Saved overlap image to '{all_path}'.")
         except Exception as e:
             logger.error(f"Could not save overlap image of all images. {e}")
 
@@ -1565,8 +1625,8 @@ class ElastixReg(Workflow):
         target_pair = self.registration_paths[source]
         target, through = (target_pair[-1], target_pair[0]) if len(target_pair) == 2 else (target_pair[0], None)
         path = self.overlap_dir / f"overlap_{source}_to_{target}.png"
-        if path.exists() and not overwrite:
-            logger.warning(f"Overlap image already exists at '{path}'. Skipping.")
+        if not overwrite and self._registration_output_is_current(path):
+            logger.warning(f"Overlap image at '{path}' is up to date. Skipping.")
             return images, greys, names
 
         pyramid_ = pyramid
@@ -1747,8 +1807,8 @@ class ElastixReg(Workflow):
                 f"Zoom region for {source} -> {target}: x={x:.1f}, y={y:.1f}, width={width_um:.1f},"
                 f" height={height_um:.1f} um ({width}x{height} px)."
             )
-            if path.exists() and not overwrite:
-                logger.warning(f"Zoom image already exists at '{path}'. Skipping.")
+            if not overwrite and self._registration_output_is_current(path):
+                logger.warning(f"Zoom image at '{path}' is up to date. Skipping.")
                 continue
             crop_origin = (origin[0] + x, origin[1] + y)
             images = []
@@ -1793,7 +1853,7 @@ class ElastixReg(Workflow):
         overwrite: bool = False,
         write_native_resolution: bool = False,
     ) -> list[Path] | None:
-        """Export images after applying transformation."""
+        """Export images, refreshing transformed outputs that predate the saved registration."""
         if fmt not in SUPPORTED_WRITE_FORMATS:
             raise ValueError(f"Unsupported format '{fmt}'. Supported formats: {SUPPORTED_WRITE_FORMATS}.")
         self.set_logger()
@@ -1998,8 +2058,8 @@ class ElastixReg(Workflow):
                 rename=rename,
             )
 
-            if _get_with_suffix(output_path, fmt).exists() and not overwrite:
-                logger.trace(f"Skipping {name} as it already exists. ({output_path})")
+            if not overwrite and self._registration_output_is_current(_get_with_suffix(output_path, fmt)):
+                logger.trace(f"Skipping {name} as it is up to date. ({output_path})")
             else:
                 logger.trace(f"Exporting {name} to {output_path}... (registered)")
                 to_write.append(
@@ -2022,8 +2082,8 @@ class ElastixReg(Workflow):
                     logger.trace(f"Skipping redundant native-resolution export for {name}; output grids match.")
                     continue
                 native_output_path = _get_native_resolution_path(output_path)
-                if _get_with_suffix(native_output_path, fmt).exists() and not overwrite:
-                    logger.trace(f"Skipping native-resolution export for {name} as it already exists.")
+                if not overwrite and self._registration_output_is_current(_get_with_suffix(native_output_path, fmt)):
+                    logger.trace(f"Skipping native-resolution export for {name} as it is up to date.")
                     continue
                 logger.trace(f"Exporting {name} to {native_output_path}... (native resolution)")
                 to_write.append(
@@ -2187,8 +2247,11 @@ class ElastixReg(Workflow):
                     suffix = Path(file).suffix
                     filename = make_new_name(name, attached_to, suffix=suffix) if rename else f"{name}{suffix}"
                     output_path = self.image_dir / filename
-                    if output_path.exists() and not overwrite:
-                        logger.trace(f"Skipping {attached_to} as it already exists ({output_path}).")
+                    current = (
+                        self._registration_output_is_current(output_path) if transform_seq else output_path.exists()
+                    )
+                    if not overwrite and current:
+                        logger.trace(f"Skipping {attached_to} as it is up to date ({output_path}).")
                         continue
                     if transform_seq is None:
                         output_path.write_bytes(Path(file).read_bytes())
@@ -2264,8 +2327,8 @@ class ElastixReg(Workflow):
                     attachment=True,
                     attachment_modality=attached_modality,
                 )
-                if _get_with_suffix(output_path, fmt).exists() and not overwrite:
-                    logger.trace(f"Skipping {attach_to_modality_key} as it already exists ({output_path}).")
+                if not overwrite and self._registration_output_is_current(_get_with_suffix(output_path, fmt)):
+                    logger.trace(f"Skipping {attach_to_modality_key} as it is up to date ({output_path}).")
                     continue
                 logger.trace(f"Exporting {attached_modality} to {output_path}... (attached)")
                 to_write.append(
@@ -2623,8 +2686,8 @@ class ElastixReg(Workflow):
 
             filename = "merged-registered" if self.name == merge_name else f"{merge_name}_merged-registered"
             output_path = self.image_dir / filename
-            if output_path.with_suffix(".ome.tiff").exists() and not overwrite:
-                logger.trace(f"Skipping {modality} as it already exists ({output_path}).")
+            if not overwrite and self._registration_output_is_current(output_path.with_suffix(".ome.tiff")):
+                logger.trace(f"Skipping {merge_name} as it is up to date ({output_path}).")
                 continue
 
             logger.trace(f"Writing {merge_name} to {output_path.name}; channel_ids={channel_ids}; as_uint8={as_uint8}")
@@ -2657,12 +2720,8 @@ class ElastixReg(Workflow):
                 "source_preprocessing": source_preprocessing,
                 "target_preprocessing": target_preprocessing,
             }
-            if edge.get("landmarks"):
-                registration_paths[f"reg_path_{index}"]["landmarks"] = {
-                    "target": edge["landmarks"][0].tolist(),
-                    "source": edge["landmarks"][1].tolist(),
-                    "weight": edge["landmark_weight"],
-                }
+            if landmarks := _landmark_config(edge):
+                registration_paths[f"reg_path_{index}"]["landmarks"] = landmarks
 
         # clean-up edges
         reg_graph_edges = []

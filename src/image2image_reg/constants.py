@@ -15,6 +15,10 @@ PRE_ALIGNED_MINIMUM_PYRAMID_SIZE = 256
 # its pyramid is built from the image size.
 MINIMUM_PYRAMID_SIZE = 64
 
+# Smallest side (in pixels) of the coarsest pyramid level of a registration preset. Coarser levels of a small image
+# are dropped, as elastix can fail on levels of a few pixels.
+DEFAULT_MINIMUM_PYRAMID_SIZE = 16
+
 # Increment when the output of background removal changes, so previously cached pre-processed images are not reused.
 BACKGROUND_SUBTRACT_VERSION = 2
 

@@ -10,7 +10,7 @@ import pytest
 import SimpleITK as sitk
 import tifffile
 
-from image2image_reg.cli.elastix import add_path_runner
+from image2image_reg.cli.elastix import add_path_runner, export_runner, register_runner
 from image2image_reg.elastix.registration import Registration
 from image2image_reg.elastix.registration_utils import _landmark_model, landmark_transform, register_2d_images
 from image2image_reg.elastix.transform_sequence import TransformSequence
@@ -58,6 +58,15 @@ def images(tmp_path_factory: pytest.TempPathFactory) -> Path:
     tifffile.imwrite(path / "source.tiff", moving)
     tifffile.imwrite(path / "mirrored.tiff", moving[:, ::-1])
     return path
+
+
+@pytest.fixture
+def initialization_only_parameters(tmp_path: Path) -> Path:
+    """Keep the starting transform so the final mapping depends only on the landmarks."""
+    params = tmp_path / "initialization-only.txt"
+    pmap = {**Registration.rigid_test.value, "MaximumNumberOfIterations": ["0"]}
+    params.write_text("\n".join(f'({key} "' + '" "'.join(values) + '")' for key, values in pmap.items()))
+    return params
 
 
 def _wrapper(image: sitk.Image) -> SimpleNamespace:
@@ -123,7 +132,8 @@ def test_landmark_weight_pulls_registration_to_landmarks(tmp_path: Path) -> None
 
     assert register("unweighted") < 1
     assert not (tmp_path / "unweighted" / "landmarks_target.txt").exists()
-    assert 5 < register("weighted", landmark_weight=10.0) < 25
+    # an equal weight ends within a few units of the landmarks; a much larger one can overshoot them
+    assert 10 < register("weighted", landmark_weight=1.0) < 30
     assert (tmp_path / "weighted" / "landmarks_source.txt").read_text().splitlines()[:2] == ["point", "4"]
 
 
@@ -205,7 +215,7 @@ def test_invalid_landmarks_are_rejected(tmp_path: Path, images: Path) -> None:
         obj.add_registration_path("source", "target", "rigid", landmarks=(TARGET_POINTS[:1], SOURCE_POINTS[:1]))
     with pytest.raises(ValueError, match="collinear"):
         line = np.array([(0.0, 0.0), (10.0, 10.0), (20.0, 20.0)])
-        obj.add_registration_path("source", "target", "rigid", landmarks=(line, line))
+        obj.add_registration_path("source", "target", ["rigid", "affine"], landmarks=(line, line))
     with pytest.raises(ValueError, match="negative"):
         obj.add_registration_path(
             "source", "target", "rigid", landmarks=(TARGET_POINTS, SOURCE_POINTS), landmark_weight=-1
@@ -220,6 +230,16 @@ def test_invalid_landmarks_are_rejected(tmp_path: Path, images: Path) -> None:
     assert obj.registration_nodes[0]["landmarks"] is None
 
 
+@pytest.mark.parametrize("model", ["rigid", "similarity"])
+def test_linear_path_accepts_collinear_landmarks(tmp_path: Path, images: Path, model: str) -> None:
+    target = np.array([(40.0, 40.0), (80.0, 80.0), (120.0, 120.0)])
+    source = np.array([TRUTH.TransformPoint(point) for point in (target * SPACING).tolist()]) / SPACING
+    obj = _project(tmp_path, images, transform=model, landmarks=(target, source))
+    obj.register(preprocess_first=False)
+
+    assert _max_error(obj.get_resampling_transform("source")) < 2
+
+
 def test_cli_adds_path_with_landmarks(tmp_path: Path, images: Path) -> None:
     obj = _project(tmp_path, images)
     obj.save()
@@ -230,3 +250,80 @@ def test_cli_adds_path_with_landmarks(tmp_path: Path, images: Path) -> None:
     node = ElastixReg.from_path(obj.project_dir).registration_nodes[0]
     assert np.allclose(node["landmarks"][1], SOURCE_POINTS / SPACING)
     assert node["landmark_weight"] == 0.2
+
+
+def test_edited_landmarks_invalidate_saved_registration_chain(
+    tmp_path: Path, images: Path, initialization_only_parameters: Path
+) -> None:
+    obj = _project(tmp_path, images)
+    for name in ("through", "independent"):
+        obj.add_modality(name, images / "target.tiff", pixel_size=SPACING)
+    params = initialization_only_parameters
+    obj.add_registration_path("source", "target", params, through="through")
+    obj.add_registration_path("independent", "target", params)
+    points = TARGET_POINTS / SPACING
+    obj.add_registration_path("through", "target", params)
+    obj.register(preprocess_first=False)
+
+    def mapped(project: ElastixReg) -> tuple[float, float]:
+        return project.get_resampling_transform("source").TransformPoint((200.0, 200.0))
+
+    before = mapped(obj)
+    obj.update_registration_path("through", "target", params, landmarks=(points, points + (4, -3)))
+    assert obj.registration_pending
+    assert "source" not in obj.transformations
+    obj.save()
+
+    reloaded = ElastixReg.from_path(obj.project_dir)
+    assert reloaded.registration_pending
+    assert set(reloaded.transformations) == {"independent"}
+    reloaded.register(preprocess_first=False)
+    assert mapped(reloaded) == pytest.approx((before[0] + 8, before[1] - 6))
+    assert mapped(ElastixReg.from_path(obj.project_dir)) == pytest.approx(mapped(reloaded))
+
+    # Weight-only changes and removal of landmarks also invalidate the saved result.
+    reloaded.update_registration_path(
+        "through", "target", params, landmarks=(points, points + (4, -3)), landmark_weight=0.25
+    )
+    reloaded.rename_modality("through", "renamed")
+    reloaded.save()
+    assert ElastixReg.from_path(obj.project_dir).registration_pending
+    reloaded.update_registration_path("renamed", "target", params)
+    reloaded.save()
+    assert ElastixReg.from_path(obj.project_dir).registration_pending
+
+
+@pytest.mark.parametrize("delay_export", [False, True])
+def test_cli_refreshes_outputs_after_landmark_edit(
+    tmp_path: Path, images: Path, initialization_only_parameters: Path, delay_export: bool
+) -> None:
+    points = TARGET_POINTS / SPACING
+    obj = _project(
+        tmp_path, images, transform=initialization_only_parameters, landmarks=(points, SOURCE_POINTS / SPACING)
+    )
+    obj.save()
+    paths = [str(obj.project_dir)]
+    options = dict(write_not_registered=False, write_attached=False, write_merged=False)
+    register_runner(paths, **options)
+    preview = obj.overlap_dir / "overlap_source_to_target.png"
+    (output,) = obj.image_dir.glob("*.ome.tiff")
+    old_preview = preview.read_bytes()
+    old_image = tifffile.imread(output)
+
+    obj.update_registration_path(
+        "source", "target", initialization_only_parameters, landmarks=(points, SOURCE_POINTS / SPACING + (14, 0))
+    )
+    obj.save()
+    register_runner(paths, write_images=not delay_export, **options)
+    assert preview.read_bytes() != old_preview
+    if delay_export:
+        np.testing.assert_array_equal(tifffile.imread(output), old_image)
+        export_runner(paths, **options)
+    assert not np.array_equal(tifffile.imread(output), old_image)
+
+    output_times = (preview.stat().st_mtime_ns, output.stat().st_mtime_ns)
+    register_runner(paths, **options)
+    assert (preview.stat().st_mtime_ns, output.stat().st_mtime_ns) == output_times
+
+    register_runner(paths, write_images=False, overwrite=True, **options)
+    assert preview.stat().st_mtime_ns > output_times[0]

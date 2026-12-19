@@ -1,6 +1,7 @@
 """Test CLI."""
 
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import click
@@ -12,6 +13,7 @@ from image2image_reg.cli.elastix import (
     _register,
     add_modality_runner,
     export_cmd,
+    new_cmd,
     parse_max_registration_pixels,
     register_cmd,
 )
@@ -142,12 +144,15 @@ def test_cli_elastix_export_commands_propagate_native_resolution(runner):
     assert obj.write.call_args.kwargs["write_native_resolution"] is True
 
 
-def test_cli_init(tmp_path):
-    """Test CLI init."""
-    tmp = tmp_path
-    exit_status = os.system(f"i2reg elastix new -n test.wsireg -o '{tmp!s}' --cache --merge")
-    assert (tmp / "test.wsireg").exists(), "No config file created."
-    assert exit_status == 0
+@pytest.mark.parametrize(
+    ("name", "folder"),
+    [("test", "test.elastix"), ("test.elastix", "test.elastix"), ("test.wsireg", "test.wsireg")],
+)
+def test_cli_init(tmp_path: Path, name: str, folder: str) -> None:
+    """Create the default folder or honor an explicit project extension."""
+    result = CliRunner().invoke(new_cmd, ["-n", name, "-o", str(tmp_path), "--cache", "--merge"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / folder / ElastixReg.CONFIG_NAME).is_file()
 
 
 def test_cli_add_images_path_attachment(tmp_path):

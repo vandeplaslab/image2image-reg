@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import typing as ty
 from copy import deepcopy
 from pathlib import Path
@@ -16,6 +17,7 @@ from loguru import logger
 
 from image2image_reg.constants import (
     DEFAULT_MAX_REGISTRATION_PIXELS,
+    DEFAULT_MINIMUM_PYRAMID_SIZE,
     MINIMUM_PYRAMID_SIZE,
     PRE_ALIGNED_MINIMUM_PYRAMID_SIZE,
 )
@@ -34,6 +36,26 @@ if ty.TYPE_CHECKING:
 _LINEAR_TRANSFORMS = ("EulerTransform", "SimilarityTransform", "AffineTransform", "TranslationTransform")
 # elastix keys that describe the grid of the fixed image
 _FIXED_GRID_KEYS = ("Size", "Spacing", "Origin", "Direction")
+_PYRAMID_SCHEDULES = ("ImagePyramidSchedule", "FixedImagePyramidSchedule", "MovingImagePyramidSchedule")
+_PER_RESOLUTION_PARAMETERS = {
+    "AutomaticParameterEstimation",
+    "BSplineInterpolationOrder",
+    "CheckNumberOfSamples",
+    "ErodeFixedMask",
+    "ErodeMask",
+    "ErodeMovingMask",
+    "GridSpacingSchedule",
+    "MaximumNumberOfIterations",
+    "MaximumNumberOfSamplingAttempts",
+    "MaximumStepLength",
+    "NewSamplesEveryIteration",
+    "NumberOfHistogramBins",
+    "NumberOfSpatialSamples",
+    "RequiredRatioOfValidSamples",
+    "SP_a",
+    "SP_A",
+    "SP_alpha",
+}
 
 
 def sitk_pmap_to_dict(pmap: sitk.ParameterMap) -> dict[str, ty.Any]:
@@ -186,12 +208,14 @@ def _shorten_pyramid(pmap: dict[str, list[str]], levels: int) -> bool:
     original_levels = int(pmap.get("NumberOfResolutions", ["1"])[0])
     if levels >= original_levels:
         return False
-    # Keep the fine-resolution settings of the existing preset.
-    for key, values in tuple(pmap.items()):
-        if len(values) == original_levels:
-            pmap[key] = values[-levels:]
-        elif key.endswith("Schedule") and len(values) == 2 * original_levels:
+    # Component lists such as Metric and ImageSampler can have the same length by coincidence.
+    for key, values in pmap.items():
+        if key in (*_PYRAMID_SCHEDULES, "GridSpacingSchedule") and len(values) == 2 * original_levels:
             pmap[key] = values[-2 * levels :]
+        elif len(values) == original_levels and (
+            key in _PER_RESOLUTION_PARAMETERS or re.fullmatch(r"Metric\d+(?:Relative)?Weight|UseMetric\d+", key)
+        ):
+            pmap[key] = values[-levels:]
     pmap["NumberOfResolutions"] = [str(levels)]
     return True
 
@@ -273,7 +297,16 @@ def _set_pyramid(
     moving : tuple
         Size (in pixels) and pixel size of the moving image.
     """
-    factors = [max(1, round(pixel_size / spacing)) for _, spacing in (fixed, moving)]
+    if not math.isfinite(pixel_size) or pixel_size <= 0:
+        raise ValueError(f"Working pixel size must be finite and positive, got {pixel_size}.")
+    factors = []
+    for name, (size, spacing) in (("target", fixed), ("source", moving)):
+        factor = max(1, round(pixel_size / spacing))
+        if factor > min(size[:2]):
+            extent = min(size[:2]) * spacing
+            message = f"Working pixel size {pixel_size:g} exceeds the {name} image's shortest side ({extent:g})."
+            raise ValueError(message)
+        factors.append(factor)
     smallest_side = min(min(size[:2]) / factor for (size, _), factor in zip((fixed, moving), factors, strict=True))
     _shorten_pyramid(pmap, _pyramid_levels(int(smallest_side), minimum_size))
     levels = int(pmap["NumberOfResolutions"][0])
@@ -430,7 +463,12 @@ def register_2d_images(
     max_registration_pixels : int, optional
         Maximum pixels per registration input. Values less than one disable this cap.
     minimum_pyramid_size : int, optional
-        Limit coarse pyramid levels to this minimum side length for small inputs.
+        Smallest side, in pixels, of the coarsest pyramid level; `DEFAULT_MINIMUM_PYRAMID_SIZE` when not given.
+        Coarser levels of a small image are dropped, as elastix can fail on levels of a few pixels. A linear model
+        that loses levels then moves by at most one pixel of the current level per iteration, as the large preset
+        step lengths belong to the dropped levels, and a non-linear model uses elastix's default step length.
+        Images whose coarsest level is at least this large keep the preset pyramid. 1 keeps every level that has
+        at least one pixel, which is the whole preset pyramid of an image of 512 pixels or more.
     initialize_with_mask : bool
         Keep automatic transform initialization when the target has a mask. Elastix then maps the centre of the
         target mask onto the centre of the moving image (or of its mask). When False, a target mask starts the first
@@ -456,9 +494,7 @@ def register_2d_images(
         Without a trustworthy overlap the registration starts as it does without this option.
     auto_mask : bool
         Restrict the registration to the tissue of the target image (`tissue_mask`) when it has no mask. Elastix
-        then samples the tissue and its outline instead of the whole image. Pyramid levels with fewer than
-        `MINIMUM_PYRAMID_SIZE` pixels on their smallest side are dropped, as too few of their pixels are inside
-        the mask; `minimum_pyramid_size` replaces that limit.
+        then samples the tissue and its outline instead of the whole image.
     linear_pixel_size : float, optional
         Pixel size, in physical units, at which the rigid, similarity and affine models finish. Their pyramids are
         then built from the size and the pixel size of the images instead of taken from the preset, see
@@ -523,10 +559,6 @@ def register_2d_images(
         target_mask = tissue_mask(target_image)
         if target_mask is None:
             logger.warning("Could not find the tissue in the target image - registration uses the whole image.")
-    # too few pixels of a pyramid level of a handful of pixels are inside a mask to register with
-    shortest_side = minimum_pyramid_size
-    if shortest_side is None and target_mask is not None and not target_is_masked:
-        shortest_side = MINIMUM_PYRAMID_SIZE
     start_aligned = pre_aligned or initial_transform is not None
     grids = tuple((image.GetSize(), sum(image.GetSpacing()[:2]) / 2) for image in (target_image, source_image))
     with MeasureTimer() as timer:
@@ -580,14 +612,15 @@ def register_2d_images(
                     f" {pmap['FixedImagePyramidSchedule'][::2]} and step lengths {pmap['MaximumStepLength']}"
                 )
             else:
-                if (
-                    shortest_side is not None
-                    and _shorten_pyramid(pmap, _pyramid_levels(smallest_side, shortest_side))
-                    and pmap.get("Transform") == ["BSplineTransform"]
-                ):
-                    # Whole-slide steps can move across a small image in one iteration.
-                    # Use Elastix's voxel-spacing default for the shortened pyramid.
-                    pmap.pop("MaximumStepLength", None)
+                levels = _pyramid_levels(smallest_side, minimum_pyramid_size or DEFAULT_MINIMUM_PYRAMID_SIZE)
+                if _shorten_pyramid(pmap, levels):
+                    if pmap.get("Transform") == ["BSplineTransform"]:
+                        # Whole-slide steps can move across a small image in one iteration.
+                        # Use Elastix's voxel-spacing default for the shortened pyramid.
+                        pmap.pop("MaximumStepLength", None)
+                    elif linear:
+                        # the large preset steps belong to the dropped levels
+                        pmap["MaximumStepLength"] = _level_step_lengths(pmap, fixed_spacing)
                 if start_aligned and _shorten_for_aligned_start(pmap, smallest_side, fixed_spacing):
                     logger.trace(
                         f"Registration model {idx} starts aligned - using {pmap['NumberOfResolutions'][0]}"
