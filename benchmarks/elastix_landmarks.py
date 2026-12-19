@@ -21,6 +21,10 @@ size. The error is the distance between the registered target landmarks and the 
 units of the pixel sizes. For comparison, `least_squares_affine_median` reports the median error of an affine
 transform fitted to the evaluation landmarks by least squares.
 
+Each run also records the quality measures of the registration (`qc_*` columns, see
+`image2image_reg.elastix.quality`), and the summary compares their pass / warn / fail status with the landmark
+success, which shows whether the thresholds of the quality check separate good from failed registrations.
+
     uv run python benchmarks/elastix_landmarks.py manifest.json output --perturb --repeats 3
 """
 
@@ -108,15 +112,28 @@ def perturb(
     return new_image, new_points
 
 
-def register(pair: dict[str, ty.Any], source: Path, output: Path, config: dict[str, ty.Any]) -> ty.Any:
-    """Register the source image of a pair and return the transform from target to source physical positions."""
+def register(
+    pair: dict[str, ty.Any], source: Path, output: Path, config: dict[str, ty.Any]
+) -> tuple[ty.Any, dict[str, ty.Any] | None]:
+    """Register the source image of a pair.
+
+    Returns the transform from target to source physical positions and the quality of the registration.
+    """
     obj = ElastixReg(name="benchmark", output_dir=output, cache=False)
     for which, path in (("target", pair["target"]), ("source", source)):
         preprocessing = getattr(Preprocessing, pair.get(f"{which}_preprocessing", "basic"))()
         obj.add_modality(which, path, pixel_size=pair[f"{which}_pixel_size"], preprocessing=preprocessing)
     obj.add_registration_path("source", "target", pair.get("registration", ["rigid", "affine"]))
     obj.register(**config)
-    return obj.transformations["source"]["full-transform-seq"].final_transform
+    transform = obj.transformations["source"]["full-transform-seq"].final_transform
+    return transform, obj.registration_nodes[0].get("quality")
+
+
+def quality_columns(quality: dict[str, ty.Any] | None) -> dict[str, ty.Any]:
+    """Return the quality of a registration as `qc_*` columns."""
+    if quality is None:
+        return {"qc_status": None}
+    return {f"qc_{key}": "; ".join(value) if key == "reasons" else value for key, value in quality.items()}
 
 
 def measure(transform: ty.Any, target: np.ndarray, source: np.ndarray) -> dict[str, float]:
@@ -179,7 +196,9 @@ def main() -> None:
                     started = perf_counter()
                     try:
                         project = args.output / "projects" / f"{pair['name']}-{case}-{config}-{repeat}"
-                        row.update(measure(register(pair, path, project, CONFIGS[config]), target, source))
+                        transform, quality = register(pair, path, project, CONFIGS[config])
+                        row.update(measure(transform, target, source))
+                        row.update(quality_columns(quality))
                     except Exception as error:  # noqa: BLE001
                         row["error"] = f"{type(error).__name__}: {str(error).splitlines()[-1][:200]}"
                     row["seconds"] = perf_counter() - started
@@ -199,6 +218,12 @@ def main() -> None:
             f"{config:10s} {len(selected):5d} {len(good) / len(selected):8.0%} {np.median(medians):18.1f}"
             f" {np.median(p90s):14.1f} {np.mean([row['seconds'] for row in selected]):6.1f}"
         )
+
+    print(f"\n{'quality':8s} {'success':>8s} {'failure':>8s}")
+    for status in ("pass", "warn", "fail", None):
+        selected = [row for row in rows if row.get("qc_status") == status]
+        n_good = sum(row["success"] for row in selected)
+        print(f"{status or 'n/a':8s} {n_good:8d} {len(selected) - n_good:8d}")
 
 
 if __name__ == "__main__":

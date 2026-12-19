@@ -335,3 +335,50 @@ def test_preprocessing_hash_includes_background_version(monkeypatch):
     monkeypatch.setattr(wrapper, "BACKGROUND_SUBTRACT_VERSION", -1)
     assert ImageWrapper.preprocessing_hash(modality) != hash_bg
     assert ImageWrapper.preprocessing_hash(plain) == hash_plain
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_scale_to_uint8_range_lookup_matches_float_path(dtype):
+    """The lookup-table path for integer images gives the same result as the per-pixel float arithmetic."""
+    from image2image_reg.utils.preprocessing import scale_to_uint8_range
+
+    rng = np.random.default_rng(0)
+    image = rng.integers(3, np.iinfo(dtype).max // 2, size=(128, 128)).astype(dtype)
+    lower = float(image.min())
+    upper = float(np.percentile(image, 99.0))
+    expected = np.rint((np.clip(image, lower, upper).astype(np.float32) - lower) * (255.0 / (upper - lower)))
+    np.testing.assert_array_equal(scale_to_uint8_range(image, 99.0), expected.astype(np.uint8))
+
+
+@pytest.mark.parametrize("clip_percentile", [None, 99.0])
+def test_preprocess_dask_array_projects_channels_as_uint8(clip_percentile):
+    """With maximum intensity projection the channels are reduced to a single uint8 plane on the fly."""
+    from image2image_reg.utils.preprocessing import preprocess_dask_array, scale_to_uint8_range
+
+    rng = np.random.default_rng(0)
+    image = rng.integers(0, 4000, size=(3, 64, 64)).astype(np.uint16)
+    channels = [scale_to_uint8_range(channel, clip_percentile).astype(np.uint8) for channel in image]
+
+    projected = preprocess_dask_array(image, [], preprocessing=Preprocessing(clip_percentile=clip_percentile))
+    assert projected.GetPixelID() == sitk.sitkUInt8
+    np.testing.assert_array_equal(sitk.GetArrayFromImage(projected), np.max(channels, axis=0))
+
+    stacked = preprocess_dask_array(
+        image, [], preprocessing=Preprocessing(clip_percentile=clip_percentile, max_intensity_projection=False)
+    )
+    assert stacked.GetPixelID() == sitk.sitkUInt8
+    np.testing.assert_array_equal(sitk.GetArrayFromImage(stacked), np.asarray(channels))
+
+
+def test_invert_intensity_keeps_zeros():
+    """Inverting a uint8 image keeps zero (background) pixels at zero."""
+    from image2image_reg.utils.preprocessing import sitk_inv_int
+
+    image = sitk.GetImageFromArray(np.array([[0, 1, 200], [255, 0, 10]], dtype=np.uint8))
+    np.testing.assert_array_equal(
+        sitk.GetArrayFromImage(sitk_inv_int(image)), np.array([[0, 254, 55], [0, 0, 245]], dtype=np.uint8)
+    )
+    np.testing.assert_array_equal(
+        sitk.GetArrayFromImage(sitk_inv_int(image, mask_zeros=False)),
+        np.array([[255, 254, 55], [0, 255, 245]], dtype=np.uint8),
+    )

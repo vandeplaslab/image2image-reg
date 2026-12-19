@@ -7,6 +7,7 @@ import typing as ty
 if ty.TYPE_CHECKING:
     import numpy as np
 
+    from image2image_reg.elastix.quality import RegistrationQuality
     from image2image_reg.elastix.transform_sequence import TransformSequence
     from image2image_reg.models import Preprocessing
 
@@ -40,6 +41,8 @@ class RegistrationNode(ty.TypedDict):
     # paired XY pixel positions in the (direct) target and in the source image
     landmarks: tuple[np.ndarray, np.ndarray] | None
     landmark_weight: float
+    # measured after the registration, see `elastix.quality.registration_quality`
+    quality: ty.NotRequired[RegistrationQuality | None]
 
 
 class SerializedRegistrationNode(ty.TypedDict):
@@ -64,6 +67,7 @@ class SerializedRegisteredRegistrationNode(ty.TypedDict):
     transform_tag: str
     source_preprocessing: Preprocessing | None
     target_preprocessing: Preprocessing | None
+    quality: ty.NotRequired[RegistrationQuality | None]
 
 
 class AttachedShapeOrPointDict(ty.TypedDict):

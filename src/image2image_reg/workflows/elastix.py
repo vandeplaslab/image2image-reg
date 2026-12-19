@@ -30,6 +30,12 @@ from image2image_reg._typing import (
     TransformPair,
 )
 from image2image_reg.constants import DEFAULT_MAX_REGISTRATION_PIXELS
+from image2image_reg.elastix.quality import (
+    RegistrationQuality,
+    format_quality,
+    quality_thumbnail,
+    registration_quality,
+)
 from image2image_reg.elastix.registration import Registration
 from image2image_reg.elastix.transform_sequence import Transform, TransformSequence
 from image2image_reg.enums import WriterMode
@@ -189,6 +195,23 @@ def _landmark_error(transforms: list[dict], landmarks: tuple[np.ndarray, np.ndar
     return float(np.linalg.norm(mapped - landmarks[1], axis=1).mean())
 
 
+def _measure_quality(
+    source: sitk.Image, target: sitk.Image, registration: TransformSequence, n_models: int
+) -> RegistrationQuality | None:
+    """Measure how well a registration overlays the source thumbnail on the target thumbnail.
+
+    The registration starts from its first maps, those before the `n_models` registration models, or from the
+    identity when there are none. Returns None, with a warning, when the quality cannot be measured.
+    """
+    n_start = len(registration.transforms) - n_models
+    start = TransformSequence(registration.transforms[:n_start], [0] * n_start).final_transform if n_start else None
+    try:
+        return registration_quality(source, target, start, registration.final_transform)
+    except Exception as exc:  # noqa: BLE001 - the measure must never fail a registration
+        logger.warning(f"Could not measure the quality of the registration: {exc}")
+        return None
+
+
 def _landmark_config(node: RegistrationNode) -> dict[str, ty.Any] | None:
     """Return the landmark settings as stored in the project configuration."""
     landmarks = node.get("landmarks")
@@ -273,6 +296,31 @@ class ElastixReg(Workflow):
         directory.mkdir(exist_ok=True, parents=True)
         return directory
 
+    @classmethod
+    def read_quality(cls, path: PathLike) -> list[tuple[str, str, RegistrationQuality | None]]:
+        """Return the source, target and quality of each registration of a project, without loading the project.
+
+        Parameters
+        ----------
+        path : PathLike
+            Project directory.
+
+        Returns
+        -------
+        list of tuple
+            One (source, target, quality) per registered registration; empty when the project was not registered.
+            The quality is None for registrations made before it was measured.
+        """
+        config_path = Path(path) / cls.REGISTERED_CONFIG_NAME
+        if not config_path.exists():
+            return []
+        edges = read_json_data(config_path).get("registration_graph_edges") or []
+        return [
+            (edge["modalities"]["source"], edge["modalities"]["target"], edge.get("quality"))
+            for edge in edges
+            if edge.get("registered")
+        ]
+
     @property
     def is_registered(self) -> bool:
         """Check if the project has registration paths and all of them have been registered."""
@@ -348,6 +396,8 @@ class ElastixReg(Workflow):
             func(f" {tee if i != n else elbow}{modalities['source']} to {modalities['target']}")
             func(f" {insert}{tee}Transformations: {edge['params']}")
             func(f" {insert}{tee}Registered: {edge['registered']}")
+            if edge.get("quality"):
+                func(f" {insert}{tee}Quality: {format_quality(edge['quality'])}")
             func(f" {insert}{tee}Source preprocessing: {edge['source_preprocessing']}")
             if edge.get("landmarks"):
                 func(f" {insert}{tee}Landmarks: {len(edge['landmarks'][0])} (weight {edge['landmark_weight']})")
@@ -644,6 +694,7 @@ class ElastixReg(Workflow):
             # setup parameters
             edge_["transforms"] = {"registration": transforms_partial_seq, "initial": initial_transforms_seq}
             edge_["registered"] = True
+            edge_["quality"] = edge.get("quality")
             edge_["transform_tag"] = f"{source}_to_{target}_transformations.json"
             self.registration_nodes[index] = edge_
         logger.trace(f"Restored previous transformation data for {source} - {target} in {timer()}")
@@ -953,6 +1004,7 @@ class ElastixReg(Workflow):
             "target_preprocessing": target_preprocessing,
             "landmarks": landmarks,
             "landmark_weight": landmark_weight,
+            "quality": None,
         }
         previous = next((edge for edge in self.registration_nodes if edge["modalities"]["source"] == source), None)
         if previous is not None and _landmark_config(previous) != _landmark_config(node):
@@ -976,7 +1028,7 @@ class ElastixReg(Workflow):
         for node in self.registration_nodes:
             name = node["modalities"]["source"]
             if name in stale_paths:
-                node.update(registered=False, transforms=None, transform_tag=None)
+                node.update(registered=False, transforms=None, transform_tag=None, quality=None)
                 self.transformations.pop(name, None)
 
     def _create_transformation_paths(self, registration_paths: dict[str, list[str]]) -> None:
@@ -1369,6 +1421,9 @@ class ElastixReg(Workflow):
                     source_preprocessing or source_modality.preprocessing, deferred, source_wrapper.image
                 )
 
+            # the images are released during the registration, so its quality is measured on thumbnails
+            thumbnails = quality_thumbnail(source_wrapper.image), quality_thumbnail(target_wrapper.image)
+
             # create registration directory
             registration_dir = self.progress_dir / f"{source}-{target}_reg_output"
             registration_dir.mkdir(exist_ok=True, parents=True)
@@ -1394,6 +1449,10 @@ class ElastixReg(Workflow):
             edge["transforms"] = {"registration": registration, "initial": initial}
             edge["registered"] = True
             edge["transform_tag"] = f"{source}_to_{target}_transformations.json"
+            edge["quality"] = _measure_quality(*thumbnails, registration, len(edge["params"]))
+            if edge["quality"] is not None:
+                log = logger.info if edge["quality"]["status"] == "pass" else logger.warning
+                log(f"Quality of the registration of {source} to {target}: {format_quality(edge['quality'])}")
 
             # load plot data
             self._generate_figures(source, target, registration_dir)
@@ -2733,6 +2792,7 @@ class ElastixReg(Workflow):
                         "params": reg_edge["params"],
                         "registered": reg_edge["registered"],
                         "transform_tag": reg_edge["transform_tag"],
+                        "quality": reg_edge.get("quality"),
                         "source_preprocessing": reg_edge["source_preprocessing"].to_dict()
                         if reg_edge["source_preprocessing"]
                         else None,

@@ -115,8 +115,23 @@ def scale_to_uint8_range(array: np.ndarray, clip_percentile: float | None = None
         upper = float(array.max())
     if upper <= lower:
         return np.zeros(array.shape, dtype=np.uint8)
+    if array.dtype in (np.uint8, np.uint16):
+        # same arithmetic applied to every possible value once, then looked up (much faster than per pixel)
+        values = np.arange(int(array.max()) + 1, dtype=np.float32)
+        lut = np.rint((np.clip(values, lower, upper) - lower) * (255.0 / (upper - lower))).astype(np.uint8)
+        if array.dtype == np.uint8:
+            return cv2.LUT(array, np.pad(lut, (0, 256 - lut.size)))
+        return lut[array]
     scaled = (np.clip(array, lower, upper).astype(np.float32) - lower) * (255.0 / (upper - lower))
     return np.rint(scaled).astype(np.uint8)
+
+
+def _scale_to_uint8(array: np.ndarray, clip_percentile: float | None) -> np.ndarray:
+    """Scale an image to the 0-255 range and return it as uint8.
+
+    Min-max scaling keeps the input dtype, but the values are already in the 0-255 range, so casting them is exact.
+    """
+    return scale_to_uint8_range(array, clip_percentile).astype(np.uint8, copy=False)
 
 
 def preprocess_dask_array(
@@ -133,7 +148,7 @@ def preprocess_dask_array(
         if array.ndim == 2:
             array = np.asarray(array)
             if preprocessing and preprocessing.as_uint8:
-                array = scale_to_uint8_range(array, preprocessing.clip_percentile)
+                array = _scale_to_uint8(array, preprocessing.clip_percentile)
             array = sitk.GetImageFromArray(array)  # type: ignore[assignment]
             logger.trace(f"Converted 2D array to SimpleITK image in {timer()} ({array.GetSize()})")
         # handle RGB image
@@ -156,9 +171,17 @@ def preprocess_dask_array(
                     array = array[sort_indices(channel_indices), :, :]
             # to save memory, convert to uint8
             if preprocessing and preprocessing.as_uint8:
-                array = np.asarray(
-                    [scale_to_uint8_range(channel, preprocessing.clip_percentile) for channel in array],
-                )
+                if preprocessing.max_intensity_projection:
+                    # project one channel at a time, so only a single plane is kept in memory
+                    projected = None
+                    for channel in array:
+                        channel = _scale_to_uint8(channel, preprocessing.clip_percentile)
+                        projected = channel if projected is None else np.maximum(projected, channel, out=projected)
+                    array = projected
+                else:
+                    array = np.asarray(
+                        [_scale_to_uint8(channel, preprocessing.clip_percentile) for channel in array],
+                    )
             array = sitk.GetImageFromArray(np.squeeze(np.asarray(array)))  # type: ignore[assignment]
             logger.trace(f"Pre-processed dask array in {timer()} ({array.GetSize()})")
     return array
@@ -304,6 +327,12 @@ def sitk_mean_int_proj(image: sitk.Image) -> sitk.Image:
 
 def sitk_inv_int(image: sitk.Image, mask_zeros: bool = True) -> sitk.Image:
     """Inverts intensity of images for registration, useful for alignment of bright field and fluorescence images."""
+    if image.GetPixelID() == sitk.sitkUInt8:
+        array = sitk.GetArrayViewFromImage(image)
+        inverted = 255 - array
+        if mask_zeros:
+            inverted[array == 0] = 0
+        return sitk.GetImageFromArray(inverted)
     mask = None
     if mask_zeros:
         image = sitk.GetArrayFromImage(image)
