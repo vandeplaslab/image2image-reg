@@ -107,3 +107,7 @@ ENV/
 
 _version.py
 uv.lock
+
+# Notes
+research_notes/
+reports/
