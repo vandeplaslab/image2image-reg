@@ -107,7 +107,8 @@ class Preprocessing(BaseModel):
 
     # spatial preprocessing
     affine: np.ndarray | None = None
-    rotate_counter_clockwise: float = 0
+    # a float, as it is after loading a project, so that the pre-processing hash does not change on reload
+    rotate_counter_clockwise: float = 0.0
     flip: CoordinateFlip | None = None
     translate_x: int = 0
     translate_y: int = 0

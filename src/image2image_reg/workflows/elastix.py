@@ -45,6 +45,8 @@ from image2image_reg.workflows._base import Workflow
 
 if ty.TYPE_CHECKING:
     import SimpleITK as sitk
+    from image2image_io.models.merge import MergeImages
+    from image2image_io.readers import BaseReader
     from numpy.typing import ArrayLike
 
     from image2image_reg.workflows.valis import ValisReg
@@ -272,6 +274,8 @@ class ElastixReg(Workflow):
             "image_sizes": {},
             "iterations": {},
             "registration_pixel_cap_factors": {},
+            # cache key (`registration_cache_extra`) each modality was pre-processed with, to find its cached transforms
+            "registration_cache_extras": {},
             "transformations": {},
         }
 
@@ -636,6 +640,9 @@ class ElastixReg(Workflow):
                     "registration_pixel_cap_factors",
                     {},
                 ) or {}
+                self.preprocessed_cache["registration_cache_extras"] = (
+                    registered_config.get("registration_cache_extras") or {}
+                )
                 self.preprocessed_cache["image_spacing"].update(
                     registered_config.get("registration_image_spacing") or {},
                 )
@@ -769,10 +776,10 @@ class ElastixReg(Workflow):
             return
         current_to_original = {current: original for original, current in mapping.items()}
         moves: list[tuple[Path, Path]] = []
-        # cache files: `<name>_hash=...` and `<name>-regpx=<n>_hash=...`
+        # cache files: `<name>_hash=...` and `<name>[-regpx=<n>][-regum=<um>]_hash=...`
         for path in self.cache_dir.iterdir():
             for original, current in mapping.items():
-                match = re.match(rf"{re.escape(original)}((?:-regpx=\d+)?_hash=.+)$", path.name)
+                match = re.match(rf"{re.escape(original)}((?:-regpx=\d+)?(?:-regum=[\d.e+-]+)?_hash=.+)$", path.name)
                 if match:
                     moves.append((path, path.with_name(current + match.group(1))))
                     break
@@ -821,6 +828,7 @@ class ElastixReg(Workflow):
                 "registration_image_spacing",
                 "registration_image_sizes",
                 "registration_pixel_cap_factors",
+                "registration_cache_extras",
             ):
                 values = registered_config.get(key)
                 config[key] = {mapping.get(k, k): v for k, v in values.items()} if values else values
@@ -1086,16 +1094,19 @@ class ElastixReg(Workflow):
         overwrite: bool = False,
         quick: bool = False,
         max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
+        registration_pixel_size: float | None = None,
     ) -> ImageWrapper:
         """Pre-process images."""
         from image2image_reg.wrapper import ImageWrapper, registration_cache_extra
 
         wrapper = ImageWrapper(modality, preprocessing, quick=True)
-        cache_extra = registration_cache_extra(max_registration_pixels)
+        cache_extra = registration_cache_extra(max_registration_pixels, registration_pixel_size)
         cached = wrapper.check_cache(self.cache_dir, self.cache_images, extra=cache_extra) if not overwrite else False
         if not cached:
             logger.trace(f"'{modality.name}' is not cached - pre-processing...")
-            wrapper.preprocess(max_registration_pixels=max_registration_pixels)
+            wrapper.preprocess(
+                max_registration_pixels=max_registration_pixels, registration_pixel_size=registration_pixel_size
+            )
             wrapper.save_cache(self.cache_dir, self.cache_images, extra=cache_extra)
         else:
             if not quick:
@@ -1112,6 +1123,7 @@ class ElastixReg(Workflow):
             self.preprocessed_cache["registration_pixel_cap_factors"][modality.name] = (
                 wrapper.registration_pixel_cap_factor
             )
+            self.preprocessed_cache["registration_cache_extras"][modality.name] = cache_extra
         return wrapper
 
     def _coregister_images(
@@ -1284,6 +1296,7 @@ class ElastixReg(Workflow):
         overwrite: bool = False,
         quick: bool = False,
         max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
+        registration_pixel_size: float | None = None,
     ) -> None:
         """Pre-process all images."""
         # TODO: add multi-core support
@@ -1291,7 +1304,7 @@ class ElastixReg(Workflow):
 
         with MeasureTimer() as timer:
             for modality in tqdm(self.modalities.values(), desc="Pre-processing images"):
-                if not self._is_being_registered(modality):
+                if not self._is_being_registered(modality, check_target=True):
                     logger.trace(f"Skipping pre-processing for {modality.name} as it's not being registered.")
                     continue
                 logger.trace(f"Pre-processing {modality.name}.")
@@ -1302,6 +1315,7 @@ class ElastixReg(Workflow):
                     overwrite=overwrite,
                     quick=quick,
                     max_registration_pixels=max_registration_pixels,
+                    registration_pixel_size=registration_pixel_size,
                 )
         logger.info(f"Pre-processing of all images took {timer(since_last=True)}.")
 
@@ -1317,6 +1331,7 @@ class ElastixReg(Workflow):
         auto_mask: bool = False,
         linear_pixel_size: float | None = None,
         nonlinear_pixel_size: float | None = None,
+        registration_pixel_size: float | None = None,
     ) -> None:
         """Co-register images.
 
@@ -1347,6 +1362,10 @@ class ElastixReg(Workflow):
             pyramids are then built from the image size and pixel size, see `register_2d_images`.
         nonlinear_pixel_size : float, optional
             The same for non-linear models (e.g. 8 um).
+        registration_pixel_size : float, optional
+            Pixel size (in physical units, e.g. 1 um) of the registration inputs. Each image is read from the coarsest
+            pyramid level whose pixel size does not exceed it, which bounds the memory of elastix. By default the
+            native resolution is used. `max_registration_pixels` is applied on top of it.
 
         Notes
         -----
@@ -1374,7 +1393,11 @@ class ElastixReg(Workflow):
 
         self.save(registered=False)
         if preprocess_first:
-            self.preprocess(n_parallel=n_parallel, max_registration_pixels=max_registration_pixels)
+            self.preprocess(
+                n_parallel=n_parallel,
+                max_registration_pixels=max_registration_pixels,
+                registration_pixel_size=registration_pixel_size,
+            )
 
         # compute transformation information
         for edge in tqdm(
@@ -1402,11 +1425,13 @@ class ElastixReg(Workflow):
                 source_modality,
                 deferred or source_preprocessing,
                 max_registration_pixels=max_registration_pixels,
+                registration_pixel_size=registration_pixel_size,
             )
             target_wrapper = self._preprocess_image(
                 target_modality,
                 target_preprocessing,
                 max_registration_pixels=max_registration_pixels,
+                registration_pixel_size=registration_pixel_size,
             )
             initial_transform = None
             landmarks = edge.get("landmarks")
@@ -2415,13 +2440,16 @@ class ElastixReg(Workflow):
         return paths
 
     def get_resampling_transform(
-        self, modality: str, max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS
+        self,
+        modality: str,
+        max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
+        registration_pixel_size: float | None = None,
     ) -> sitk.Transform:
         """Return a physical output-to-source transform for independent tiled resampling.
 
         Uses the same original-reference geometry as registered image export.
         Registration must be complete; an untransformed reference uses identity.
-        The pixel cap must match the registration run to locate preparation metadata.
+        The pixel cap and registration pixel size must match the registration run to locate preparation metadata.
         """
         import SimpleITK as sitk
 
@@ -2435,7 +2463,9 @@ class ElastixReg(Workflow):
             _, sequence, _ = self._prepare_registered_transform(modality, to_original_size=True)
         else:
             _, sequence, _ = self._prepare_not_registered_transform(
-                modality, to_original_size=True, cache_extra=registration_cache_extra(max_registration_pixels)
+                modality,
+                to_original_size=True,
+                cache_extra=registration_cache_extra(max_registration_pixels, registration_pixel_size),
             )
         if sequence is None:
             return sitk.Transform(2, sitk.sitkIdentity)
@@ -2473,10 +2503,27 @@ class ElastixReg(Workflow):
         return float(factors.get(modality_key, 1.0) or 1.0)
 
     def _get_output_grid_for_modality(self, modality_key: str) -> tuple[tuple[float, float], tuple[int, int]]:
-        """Return output spacing and size after removing registration-only capping."""
+        """Return output spacing and size after removing registration-only capping.
+
+        A capped modality without spatial pre-processing uses its native grid, so images registered to it have exactly
+        its size and it is itself exported without resampling.
+        """
+        cap_factor = self._get_registration_pixel_cap_factor(modality_key)
+        modality = self.modalities.get(modality_key)
+        if (
+            cap_factor != 1.0
+            and modality is not None
+            and not _has_spatial_preprocessing(modality)
+            and not self.original_size_transforms.get(modality_key)
+        ):
+            from image2image_reg.wrapper import ImageWrapper
+
+            reader = ImageWrapper(modality, quick=True).reader
+            height, width = (int(i) for i in reader.image_shape)
+            resolution = float(reader.resolution)
+            return (resolution, resolution), (width, height)
         spacing = self.preprocessed_cache["image_spacing"][modality_key]
         size = self.preprocessed_cache["image_sizes"][modality_key]
-        cap_factor = self._get_registration_pixel_cap_factor(modality_key)
         output_spacing = (float(spacing[0]) / cap_factor, float(spacing[1]) / cap_factor)
         output_size = (
             max(1, round(float(size[0]) * cap_factor)),
@@ -2572,15 +2619,14 @@ class ElastixReg(Workflow):
         transform_seq = None
         # handle any spatial pre-processing. The original-size transform only undoes the modality's own crop, so it is
         # never applied on its own: an edge-only crop (target preprocessing override) leaves this modality unchanged.
-        if modality.preprocessing and (
-            modality.preprocessing.rotate_counter_clockwise != 0
-            or modality.preprocessing.flip
-            or modality.preprocessing.translate_x != 0
-            or modality.preprocessing.translate_y != 0
-            or modality.preprocessing.affine is not None
-            or modality.is_cropped()
-        ):
-            initial_transform = ImageWrapper.load_initial_transform(modality, self.cache_dir, extra=cache_extra)
+        if _has_spatial_preprocessing(modality, include_downsample=False):
+            # without an explicit cache key, use the one the modality was pre-processed with during registration
+            lookup_extra = (
+                cache_extra
+                if cache_extra is not None
+                else self.preprocessed_cache.get("registration_cache_extras", {}).get(modality_key)
+            )
+            initial_transform = ImageWrapper.load_initial_transform(modality, self.cache_dir, extra=lookup_extra)
             if cache_extra is not None and not initial_transform:
                 message = f"Preparation transforms are missing for {modality_key}."
                 raise ValueError(message)
@@ -2591,7 +2637,7 @@ class ElastixReg(Workflow):
             elif to_original_size and modality.is_cropped():
                 # fall back to the transform stored during registration when the cache does not have it
                 original_size_transform = ImageWrapper.load_original_size_transform(
-                    modality, self.cache_dir, extra=cache_extra
+                    modality, self.cache_dir, extra=lookup_extra
                 ) or self.original_size_transforms.get(modality_key)
                 if original_size_transform:
                     transform_seq.append(_original_size_transform_sequence(original_size_transform))
@@ -2617,9 +2663,7 @@ class ElastixReg(Workflow):
         if not transform_seq and modality.output_pixel_size:
             transform_seq = self._identity_transform_sequence(modality_key)
             transform_seq.set_output_spacing(modality.output_pixel_size)
-        elif not transform_seq and self._get_registration_pixel_cap_factor(modality.name) != 1.0:
-            transform_seq = self._identity_transform_sequence(modality_key)
-            self._apply_output_grid_for_modality(transform_seq, modality.name)
+        # a capped modality without spatial pre-processing is exported as it is: its native grid is the output grid
         elif (
             transform_seq
             and not modality.output_pixel_size
@@ -2645,9 +2689,11 @@ class ElastixReg(Workflow):
         as_uint8: bool | None = None,
         preview: bool = False,
     ) -> Path:
-        """Transform and write image."""
-        from image2image_io.writers import OmeTiffWriter
+        """Transform and write image.
 
+        The image is streamed tile-by-tile: each block of the output is resampled from the source region it maps onto,
+        so memory stays bounded by a few blocks rather than by whole image planes.
+        """
         from image2image_reg.wrapper import ImageWrapper
 
         if isinstance(modality, str):
@@ -2656,9 +2702,7 @@ class ElastixReg(Workflow):
         as_uint8_ = as_uint8
         wrapper = ImageWrapper(modality, preview=preview)
         logger.trace(f"Writing '{filename}' with {transformations} transform...")
-        if fmt in ["ome-tiff", "ome-tiff-by-plane"]:
-            writer = OmeTiffWriter(wrapper.reader, transformer=transformations)
-        else:
+        if fmt not in ["ome-tiff", "ome-tiff-by-plane"]:
             raise ValueError("Other writers are nto yet supported")
         name = filename.name if not preview else filename.name + "_preview"
 
@@ -2685,14 +2729,15 @@ class ElastixReg(Workflow):
         if isinstance(as_uint8_, bool):
             as_uint8 = as_uint8_
         logger.trace(f"Writing {name} to {filename}; channel_ids={channel_ids}; as_uint8={as_uint8}")
-        return writer.write(
+        return _write_tiled_image(
+            wrapper.reader,
+            transformations,
             name,
-            output_dir=self.image_dir,
+            self.image_dir,
             channel_ids=channel_ids,
+            channel_names=channel_names,
             as_uint8=as_uint8,
             tile_size=tile_size,
-            channel_names=channel_names,
-            overwrite=True,
         )
 
     def _transform_write_merge_images(
@@ -2704,7 +2749,6 @@ class ElastixReg(Workflow):
         overwrite: bool = False,
     ) -> list[Path]:
         from image2image_io.models.merge import MergeImages
-        from image2image_io.writers.merge_tiff_writer import MergeOmeTiffWriter
 
         as_uint8_ = as_uint8
         merged_paths = []
@@ -2751,14 +2795,15 @@ class ElastixReg(Workflow):
 
             logger.trace(f"Writing {merge_name} to {output_path.name}; channel_ids={channel_ids}; as_uint8={as_uint8}")
             merge = MergeImages(paths, pixel_sizes, channel_names=channel_names)
-            writer = MergeOmeTiffWriter(merge, transformers=transformations)
-            path = writer.write(
-                output_path.name,
+            path = _write_tiled_merge(
+                merge,
+                transformations,
                 sub_images,
-                output_dir=self.image_dir,
-                tile_size=tile_size,
-                as_uint8=as_uint8,
+                output_path.name,
+                self.image_dir,
                 channel_ids=channel_ids,
+                as_uint8=as_uint8,
+                tile_size=tile_size,
             )
             merged_paths.append(path)
         return merged_paths
@@ -2817,6 +2862,7 @@ class ElastixReg(Workflow):
             "registration_pixel_cap_factors": self.preprocessed_cache["registration_pixel_cap_factors"]
             if registered
             else None,
+            "registration_cache_extras": self.preprocessed_cache["registration_cache_extras"] if registered else None,
             **self._get_attachment_and_merge_config(),
         }
         return config
@@ -2971,3 +3017,115 @@ def _get_native_resolution_path(path: Path) -> Path:
     """Return a filename with the native suffix."""
     name = path.stem.replace(".ome", "")
     return path.with_name(f"{name}_native")
+
+
+def _has_spatial_preprocessing(modality: Modality, include_downsample: bool = True) -> bool:
+    """Whether the pre-processing of a modality changes its pixel grid (rotation, flip, translation, affine, crop)."""
+    preprocessing = modality.preprocessing
+    if not preprocessing:
+        return False
+    return (
+        preprocessing.rotate_counter_clockwise != 0
+        or bool(preprocessing.flip)
+        or preprocessing.translate_x != 0
+        or preprocessing.translate_y != 0
+        or preprocessing.affine is not None
+        or modality.is_cropped()
+        or (include_downsample and preprocessing.downsample > 1)
+    )
+
+
+def _write_tiled_image(
+    reader: BaseReader,
+    transformations: TransformSequence | None,
+    name: str,
+    output_dir: Path,
+    channel_ids: list[int | tuple[int, ...]] | None = None,
+    channel_names: list[str] | None = None,
+    as_uint8: bool | None = None,
+    tile_size: int = 512,
+) -> Path:
+    """Write `reader`, resampled onto the output grid of `transformations`, to OME-TIFF tile-by-tile.
+
+    Output sizes, values and metadata follow `OmeTiffWriter`; the transformed image is never held as a whole plane.
+    Grids that the tiled path cannot represent (rotated output direction, anisotropic spacing) use `OmeTiffWriter`.
+    """
+    from image2image_io.writers import OmeTiffTileWriter, OmeTiffWriter
+
+    from image2image_reg.elastix.tiles import TransformedImageArray, is_identity_direction
+
+    if transformations is not None and (
+        not is_identity_direction(transformations.output_direction) or not np.isclose(*transformations.output_spacing)
+    ):
+        logger.warning(f"Writing '{name}' plane-by-plane as its output grid is rotated or anisotropic.")
+        writer = OmeTiffWriter(reader, transformer=transformations)
+        return writer.write(
+            name,
+            output_dir=output_dir,
+            channel_ids=channel_ids,
+            as_uint8=as_uint8,
+            tile_size=tile_size,
+            channel_names=channel_names,
+            overwrite=True,
+        )
+
+    array = TransformedImageArray(reader, transformations, channel_ids)
+    if reader.is_rgb:
+        channel_names = None  # RGB samples are not named in the OME-XML
+    else:
+        channel_names = list(channel_names or reader.channel_names)
+        if len(channel_names) != len(array.channel_ids):
+            if not all(isinstance(i, int) for i in array.channel_ids):
+                message = "The number of channel ids and channel names does not match."
+                raise ValueError(message)
+            channel_names = [channel_names[i] for i in array.channel_ids]
+    resolution = transformations.output_spacing[0] if transformations is not None else reader.resolution
+    writer = OmeTiffTileWriter(array, resolution=resolution, channel_names=channel_names, is_rgb=array.is_rgb)
+    return writer.write(name, output_dir=output_dir, tile_size=tile_size, as_uint8=bool(as_uint8), overwrite=True)
+
+
+def _write_tiled_merge(
+    merge: MergeImages,
+    transformations: list[TransformSequence | None],
+    reader_names: list[str],
+    name: str,
+    output_dir: Path,
+    channel_ids: list[list[int] | None],
+    as_uint8: bool | None = None,
+    tile_size: int = 512,
+) -> Path:
+    """Write the images of `merge`, each resampled by its transformation, to one OME-TIFF tile-by-tile.
+
+    Uses `MergeOmeTiffTileWriter`, falling back to `MergeOmeTiffWriter` when an output grid is rotated or anisotropic,
+    or the grids differ.
+
+    With `as_uint8`, each channel is rescaled to 0-255 only when the merged data type is not already uint8, as in the
+    export of a single image. `MergeOmeTiffWriter` also stretches uint8 channels to 0-255, so a merge of only uint8
+    images keeps its original values here.
+    """
+    from image2image_io.writers.merge_tiff_tile_writer import MergeOmeTiffTileWriter
+    from image2image_io.writers.merge_tiff_writer import MergeOmeTiffWriter
+
+    from image2image_reg.elastix.tiles import TransformedImageArray, is_identity_direction
+
+    arrays = None
+    if all(
+        t is None or (is_identity_direction(t.output_direction) and np.isclose(*t.output_spacing))
+        for t in transformations
+    ):
+        arrays = [
+            TransformedImageArray(reader, transform)
+            for reader, transform in zip(merge.readers, transformations, strict=True)
+        ]
+        if any(a.image_shape != arrays[0].image_shape or not np.allclose(a.spacing, arrays[0].spacing) for a in arrays):
+            arrays = None
+    if arrays is None:
+        logger.warning(f"Writing '{name}' plane-by-plane as its output grids are rotated, anisotropic or differ.")
+        writer = MergeOmeTiffWriter(merge, transformers=transformations)
+        return writer.write(
+            name, reader_names, output_dir=output_dir, tile_size=tile_size, as_uint8=as_uint8, channel_ids=channel_ids
+        )
+
+    return MergeOmeTiffTileWriter(merge, sources=arrays).write(
+        name, reader_names, output_dir=output_dir, tile_size=tile_size, as_uint8=as_uint8, channel_ids=channel_ids
+    )

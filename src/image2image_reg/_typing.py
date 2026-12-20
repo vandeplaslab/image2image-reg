@@ -98,6 +98,7 @@ class ElastixRegConfig(ty.TypedDict):
     registration_image_spacing: dict[str, tuple[float, ...]] | None
     registration_image_sizes: dict[str, tuple[int, ...]] | None
     registration_pixel_cap_factors: dict[str, float] | None
+    registration_cache_extras: dict[str, str | None] | None
 
 
 class ValisRegConfig(ty.TypedDict):

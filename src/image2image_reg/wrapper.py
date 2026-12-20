@@ -33,12 +33,25 @@ def normalize_max_registration_pixels(max_registration_pixels: int | None) -> in
     return int(max_registration_pixels)
 
 
-def registration_cache_extra(max_registration_pixels: int | None) -> str | None:
-    """Return cache suffix for a registration pixel cap."""
-    max_registration_pixels = normalize_max_registration_pixels(max_registration_pixels)
-    if max_registration_pixels is None:
+def normalize_registration_pixel_size(registration_pixel_size: float | None) -> float | None:
+    """Normalize the registration pixel size, where None or a value <= 0 means native resolution."""
+    if registration_pixel_size is None or registration_pixel_size <= 0:
         return None
-    return f"regpx={max_registration_pixels}"
+    return float(registration_pixel_size)
+
+
+def registration_cache_extra(
+    max_registration_pixels: int | None, registration_pixel_size: float | None = None
+) -> str | None:
+    """Return cache suffix for a registration pixel cap and/or registration pixel size."""
+    max_registration_pixels = normalize_max_registration_pixels(max_registration_pixels)
+    registration_pixel_size = normalize_registration_pixel_size(registration_pixel_size)
+    parts = []
+    if max_registration_pixels is not None:
+        parts.append(f"regpx={max_registration_pixels}")
+    if registration_pixel_size is not None:
+        parts.append(f"regum={registration_pixel_size:g}")
+    return "-".join(parts) or None
 
 
 def _reader_channel_count(reader: BaseReader) -> int | None:
@@ -256,25 +269,47 @@ class ImageWrapper:
         self.image = None
         self._mask = None
 
-    def _get_capped_image(self, max_registration_pixels: int | None) -> tuple[ty.Any, float]:
-        """Return a registration image array and matching pixel size."""
+    def _get_capped_image(
+        self, max_registration_pixels: int | None, registration_pixel_size: float | None = None
+    ) -> tuple[ty.Any, float]:
+        """Return a registration image array and matching pixel size.
+
+        Parameters
+        ----------
+        max_registration_pixels
+            Maximum number of pixels (height * width) of the registration image. None or <= 0 means no limit.
+        registration_pixel_size
+            Target pixel size (in physical units) of the registration image. The coarsest pyramid level whose pixel
+            size does not exceed it is used. None or <= 0 means native resolution. When both are set, the pixel cap
+            is applied on top of the selected level.
+        """
         if self.reader is None:
             raise ValueError(f"Could not initialize reader for {self.modality.name}.")
         max_registration_pixels = normalize_max_registration_pixels(max_registration_pixels)
+        registration_pixel_size = normalize_registration_pixel_size(registration_pixel_size)
 
         image = self.reader.pyramid[0]
         image_shape = _spatial_shape(image, self.reader)
         pixel_size = float(self.reader.resolution or self.modality.pixel_size or 1.0)
         original_pixel_size = pixel_size
         self.registration_pixel_cap_factor = 1.0
-        if max_registration_pixels is None:
+
+        start_index = 0
+        if registration_pixel_size is not None:
+            for idx, candidate in enumerate(self.reader.pyramid):
+                candidate_scale = _scale_for_pyramid(self.reader, idx, _spatial_shape(candidate, self.reader))
+                if candidate_scale > registration_pixel_size * (1 + 1e-6):
+                    break
+                start_index = idx
+        if max_registration_pixels is None and start_index == 0:
             return image, pixel_size
 
-        selected_index = 0
-        selected_shape = image_shape
-        for idx, candidate in enumerate(self.reader.pyramid):
+        selected_index = start_index
+        selected_shape = _spatial_shape(self.reader.pyramid[start_index], self.reader)
+        for idx in range(start_index, len(self.reader.pyramid)):
+            candidate = self.reader.pyramid[idx]
             candidate_shape = _spatial_shape(candidate, self.reader)
-            if candidate_shape[0] * candidate_shape[1] <= max_registration_pixels:
+            if max_registration_pixels is None or candidate_shape[0] * candidate_shape[1] <= max_registration_pixels:
                 image = candidate
                 selected_index = idx
                 selected_shape = candidate_shape
@@ -287,7 +322,7 @@ class ImageWrapper:
             pixel_size = _scale_for_pyramid(self.reader, selected_index, selected_shape)
 
         n_pixels = selected_shape[0] * selected_shape[1]
-        if n_pixels > max_registration_pixels:
+        if max_registration_pixels is not None and n_pixels > max_registration_pixels:
             factor = math.ceil(math.sqrt(n_pixels / max_registration_pixels))
             image = _slice_spatial_axes(image, factor, self.reader)
             selected_shape = _spatial_shape(image, self.reader)
@@ -365,6 +400,8 @@ class ImageWrapper:
                 filename_with_suffix(filename, "registration_pixel_cap", ".json"),
                 {"factor": self.registration_pixel_cap_factor},
             )
+            # TIFF stores the spacing as a rational number, which changes it slightly (e.g. 1.0 -> 1.000000015)
+            write_json_data(filename_with_suffix(filename, "spacing", ".json"), list(self.image.GetSpacing()))
             # write mask
             if self.mask is not None:
                 sitk.WriteImage(self.mask, str(filename_with_suffix(filename, "mask", ".tiff")), useCompression=True)
@@ -403,6 +440,12 @@ class ImageWrapper:
                 self.registration_pixel_cap_factor = float(data.get("factor", 1.0) or 1.0)
             if filename_with_suffix(filename, "mask", ".tiff").exists():
                 self._mask = sitk.ReadImage(str(filename_with_suffix(filename, "mask", ".tiff")))
+            if filename_with_suffix(filename, "spacing", ".json").exists():
+                # restore the exact spacing, as the registration is sensitive to its (tiny) TIFF rounding
+                spacing = tuple(float(i) for i in read_json_data(filename_with_suffix(filename, "spacing", ".json")))
+                for image in (self.image, self._mask):
+                    if image is not None:
+                        image.SetSpacing(spacing)
         logger.trace(f"Loaded data from cache in {timer()}")
 
     @classmethod
@@ -435,15 +478,27 @@ class ImageWrapper:
                 transforms.extend(data)
         return transforms or None
 
-    def preprocess(self, max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS) -> None:
-        """Pre-process image."""
+    def preprocess(
+        self,
+        max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
+        registration_pixel_size: float | None = None,
+    ) -> None:
+        """Pre-process image.
+
+        Parameters
+        ----------
+        max_registration_pixels
+            Maximum number of pixels of the registration image. None or <= 0 means no limit.
+        registration_pixel_size
+            Target pixel size of the registration image, picked from the image pyramid. None means native resolution.
+        """
         from image2image_reg.utils.preprocessing import convert_and_cast, preprocess, preprocess_dask_array
 
         preprocessing = self.preprocessing or self.modality.preprocessing
         transform_mask = bool(preprocessing and preprocessing.transform_mask)
 
         # retrieve the best registration image before materializing the array
-        image, pixel_size = self._get_capped_image(max_registration_pixels)
+        image, pixel_size = self._get_capped_image(max_registration_pixels, registration_pixel_size)
         channel_names = self.reader.channel_names
 
         # pre-process image

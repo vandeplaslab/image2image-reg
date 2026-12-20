@@ -73,6 +73,19 @@ def describe_add_path(ctx: MethodContext) -> str | None:
     return f"{text}, using {_software(ctx)}."
 
 
+def _registration_pixel_size(ctx: MethodContext) -> float | None:
+    """Return the `--registration_pixel_size` of a step, or None when it registered at native resolution."""
+    from image2image_reg.constants import DEFAULT_REGISTRATION_PIXEL_SIZE
+
+    value = ctx.param("registration_pixel_size")
+    if value is None or value.strip().lower() in ("none", "null"):
+        return None
+    try:
+        return float(value)
+    except ValueError:  # the flag was given without a value
+        return DEFAULT_REGISTRATION_PIXEL_SIZE
+
+
 def describe_register(ctx: MethodContext) -> str:
     """Describe `i2reg elastix register`: running the registration paths of a project."""
     from imspy_core.provenance.methods import join_words, short_name
@@ -87,6 +100,9 @@ def describe_register(ctx: MethodContext) -> str:
     limit = (ctx.param("max_registration_pixels") or "0").strip()
     if limit.lower() not in ("0", "off", "none", "uncapped"):
         options.append(f"each registration input was limited to {limit} pixels")
+    pixel_size = _registration_pixel_size(ctx)
+    if pixel_size is not None:
+        options.append(f"each registration input was read at a pixel size of at most {pixel_size:g} um")
     if options:
         text += f"; {join_words(options)}"
     return f"{text}, using {_software(ctx)}."

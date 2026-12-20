@@ -73,7 +73,13 @@ def test_register(command: str) -> None:
     assert text.startswith("Images of the registration project 'sample.wsireg' were co-registered with elastix")
     assert "image histograms were matched before registration" in text
     assert "limited to 100M pixels" in text
+    assert "pixel size of at most" not in text
     assert "<external>" not in text
+
+
+def test_register_pixel_size() -> None:
+    text = _describe(["i2reg", "elastix", "register", "--project_dir", PROJECT, "--registration_pixel_size", "2"])
+    assert "each registration input was read at a pixel size of at most 2 um" in text
 
 
 def test_other_subcommands_fall_back() -> None:
