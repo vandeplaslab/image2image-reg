@@ -116,7 +116,7 @@ class ValisReg(Workflow):
                 config = read_json_data(config_path)
             if config and "name" not in config:
                 config["name"] = path.stem
-            obj = cls(project_dir=path, **config)
+            obj = cls(project_dir=path, **(config or {}))
             if config_path.exists():
                 obj.load_from_i2valis(raise_on_error=raise_on_error)
         logger.trace(f"Restored from config in {timer()}")
@@ -397,8 +397,11 @@ class ValisReg(Workflow):
                 logger.info(f"Image of '{slide}' was moved; using '{path}'.")
                 project.slide(slide).path_absolute = str(path.resolve())
 
-    def _mergeable_groups(self) -> dict[str, list[str]]:
-        """Return the merge groups that can be written: registered image modalities sharing one data type."""
+    def _mergeable_groups(self, as_uint8: bool | None = None) -> dict[str, list[str]]:
+        """Return the merge groups that can be written: registered image modalities sharing one data type.
+
+        With `as_uint8`, all images are converted to uint8 so their data types can differ.
+        """
         from image2image_reg.valis.utilities import open_modality_reader
 
         registered = set(self.get_image_modalities(with_attachment=False))
@@ -416,7 +419,7 @@ class ValisReg(Workflow):
                 reader = open_modality_reader(self.modalities[name])
                 dtypes.add(str(reader.dtype))
                 reader.close()
-            if len(dtypes) > 1:
+            if len(dtypes) > 1 and not as_uint8:
                 logger.warning(f"Cannot merge '{merge_name}': the images have different data types {sorted(dtypes)}.")
                 continue
             groups[merge_name] = list(names)
@@ -506,13 +509,17 @@ class ValisReg(Workflow):
         tile_size: int = 512,
         as_uint8: bool | None = None,
         rename: bool = False,
+        clip: str = "ignore",
         overwrite: bool = False,
+        write_native_resolution: bool = False,
         **kwargs: ty.Any,
     ) -> list | None:
         """Export images after applying transformation.
 
         Images are always written as OME-TIFF. All image modalities are registered, so `write_not_registered` has
-        nothing to write.
+        nothing to write. `clip` (`ignore`, `clip`, `remove` or `part-remove`) sets what happens to attached points and
+        shapes outside of the registered image. `write_native_resolution` also writes the registered images at the
+        pixel size of their source image. `as_uint8` rescales each channel to 0-255 to reduce the size of the files.
         """
         if not self.registrar:
             raise ValueError("Registrar not found. Please register first.")
@@ -524,7 +531,7 @@ class ValisReg(Workflow):
         if n_parallel is None or n_parallel < 1:
             n_parallel = 1
 
-        merge_groups = self._mergeable_groups() if write_merged and self.merge_modalities else {}
+        merge_groups = self._mergeable_groups(as_uint8) if write_merged and self.merge_modalities else {}
         # only skip images whose merge can be written, otherwise they would be lost
         merged = {name for names in merge_groups.values() for name in names} if remove_merged else set()
 
@@ -539,14 +546,15 @@ class ValisReg(Workflow):
                     rename=rename,
                     overwrite=overwrite,
                     exclude=merged,
+                    write_native_resolution=write_native_resolution,
                 ),
             )
 
         # export attachment modalities
         if write_attached_shapes:
-            paths.extend(self._export_attachment_shapes(n_parallel=n_parallel, overwrite=overwrite))
+            paths.extend(self._export_attachment_shapes(n_parallel=n_parallel, clip=clip, overwrite=overwrite))
         if write_attached_points:
-            paths.extend(self._export_attachment_points(n_parallel=n_parallel, overwrite=overwrite))
+            paths.extend(self._export_attachment_points(n_parallel=n_parallel, clip=clip, overwrite=overwrite))
         if write_attached_images:
             paths.extend(
                 self._export_attachment_images(
@@ -558,7 +566,9 @@ class ValisReg(Workflow):
                 ),
             )
         if merge_groups:
-            paths.extend(self._export_merged_images(merge_groups, tile_size=tile_size, overwrite=overwrite))
+            paths.extend(
+                self._export_merged_images(merge_groups, tile_size=tile_size, as_uint8=as_uint8, overwrite=overwrite)
+            )
         return paths
 
     def _export_registered_images(
@@ -569,6 +579,7 @@ class ValisReg(Workflow):
         rename: bool = False,
         overwrite: bool = False,
         exclude: ty.Collection[str] = (),
+        write_native_resolution: bool = False,
     ) -> list[Path]:
         from image2image_reg.valis.transform import transform_registered_image
 
@@ -588,13 +599,18 @@ class ValisReg(Workflow):
                 path_to_name_map=path_to_name_map,
                 rename=rename,
                 paths=[self.modalities[name].path for name in names],
+                write_native_resolution=write_native_resolution,
             )
         if paths:
             logger.info(f"Exported registered images in {timer()}")
         return paths
 
     def _export_merged_images(
-        self, groups: dict[str, list[str]], tile_size: int = 512, overwrite: bool = False
+        self,
+        groups: dict[str, list[str]],
+        tile_size: int = 512,
+        as_uint8: bool | None = None,
+        overwrite: bool = False,
     ) -> list[Path]:
         from image2image_reg.valis.transform import merge_registered_images
 
@@ -613,6 +629,7 @@ class ValisReg(Workflow):
                         [self.modalities[name].path for name in names],
                         non_rigid=self.non_rigid_registration,
                         tile_size=tile_size,
+                        as_uint8=as_uint8,
                         overwrite=overwrite,
                     )
                 )
@@ -620,7 +637,9 @@ class ValisReg(Workflow):
             logger.info(f"Exported merged images in {timer()}")
         return paths
 
-    def _export_attachment_shapes(self, n_parallel: int = 1, overwrite: bool = False) -> list[Path]:
+    def _export_attachment_shapes(
+        self, n_parallel: int = 1, clip: str = "ignore", overwrite: bool = False
+    ) -> list[Path]:
         from image2image_reg.valis.transform import transform_attached_shapes
 
         paths = []
@@ -640,6 +659,7 @@ class ValisReg(Workflow):
                     attached_dict["files"],
                     output_dir=self.image_dir,
                     source_pixel_size=source_pixel_size,
+                    clip=clip,
                     overwrite=overwrite,
                     non_rigid=self.non_rigid_registration,
                 )
@@ -648,7 +668,9 @@ class ValisReg(Workflow):
             logger.info(f"Exported attached shapes in {timer()}")
         return paths
 
-    def _export_attachment_points(self, n_parallel: int = 1, overwrite: bool = False) -> list[Path]:
+    def _export_attachment_points(
+        self, n_parallel: int = 1, clip: str = "ignore", overwrite: bool = False
+    ) -> list[Path]:
         from image2image_reg.valis.transform import transform_attached_points
 
         paths = []
@@ -668,6 +690,7 @@ class ValisReg(Workflow):
                     attached_dict["files"],
                     output_dir=self.image_dir,
                     source_pixel_size=source_pixel_size,
+                    clip=clip,
                     overwrite=overwrite,
                     non_rigid=self.non_rigid_registration,
                 )

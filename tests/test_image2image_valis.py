@@ -831,3 +831,241 @@ def test_valis_registration_keeps_the_modality_pixel_size(tmp_path: Path, monkey
     exported = obj.write(write_merged=False)
     with tifffile.TiffFile(exported[0]) as tif:
         assert 'PhysicalSizeX="0.5"' in (tif.ome_metadata or "")
+
+
+def _square(x: float, y: float, size: float = 40.0) -> list[list[float]]:
+    return [[x, y], [x + size, y], [x + size, y + size], [x, y + size], [x, y]]
+
+
+@pytest.mark.parametrize("pixel_size", [PIXEL_SIZE, 1.0])
+def test_valis_clip_modes(tmp_path: Path, pixel_size: float) -> None:
+    """`clip` is applied to attached points and shapes, in pixels (pixel size != 1) and in micrometres."""
+    pytest.importorskip("image2image_valis")
+    import json
+
+    import polars as pl
+    from koyo.json import read_json_data
+
+    _height, width = CROP_SHAPE
+    scale = 1.0 if pixel_size != 1.0 else PIXEL_SIZE  # units of the files per pixel
+    obj, _ = _review_project(tmp_path, [_crop(_blob_tissue()), _crop(_blob_tissue(), 9, -6)], reference="s0")
+    inside, partial, outside = _square(100, 100), _square(width - 20, 100), _square(width + 50, 100)
+    geometries = [
+        {"type": "Polygon", "coordinates": [inside]},
+        {"type": "Polygon", "coordinates": [partial]},
+        {"type": "MultiPolygon", "coordinates": [[inside], [outside]]},
+        {"type": "Point", "coordinates": [width + 10, 5]},
+        {"type": "LineString", "coordinates": [[0, 0], [10, 10], [-10, 10]]},
+    ]
+
+    def _scale(coordinates: ty.Any) -> ty.Any:
+        return [_scale(c) for c in coordinates] if isinstance(coordinates, list) else coordinates * scale
+
+    features = [
+        {"type": "Feature", "properties": {}, "geometry": {**g, "coordinates": _scale(g["coordinates"])}}
+        for g in geometries
+    ]
+    shapes, points, cells = tmp_path / "shapes.geojson", tmp_path / "points.csv", tmp_path / "cells.csv"
+    shapes.write_text(json.dumps(features))
+    points.write_text("x,y\n" + "\n".join(f"{x * scale},{y * scale}" for x, y in [(0, 0), (50, 50), (width + 9, 50)]))
+    rows = [(name, *xy) for name, ring in zip("abc", (inside, partial, outside), strict=True) for xy in ring]
+    cells.write_text("cell,x,y\n" + "\n".join(f"{name},{x * scale},{y * scale}" for name, x, y in rows))
+    obj.add_attachment_geojson("s0", "shapes", shapes, pixel_size=pixel_size)
+    obj.add_attachment_points("s0", "points", [points, cells], pixel_size=pixel_size)
+    obj.save()
+    obj.register()
+
+    def _export(clip: str) -> tuple[list[dict], pl.DataFrame, pl.DataFrame]:
+        kws = {"write_registered": False, "write_attached_shapes": True, "write_attached_points": True}
+        written = {Path(p).name.split(".")[0].split("_")[0]: p for p in obj.write(clip=clip, overwrite=True, **kws)}
+        geometries = [feature["geometry"] for feature in read_json_data(written["shapes"])]
+        return geometries, pl.read_csv(written["points"]), pl.read_csv(written["cells"])
+
+    shapes_, points_, cells_ = _export("ignore")
+    assert (len(shapes_), len(points_), len(cells_)) == (5, 3, 15)
+
+    shapes_, points_, cells_ = _export("clip")
+    assert (len(shapes_), len(points_), len(cells_)) == (5, 3, 15)
+    assert np.allclose(np.max(shapes_[1]["coordinates"][0], axis=0)[0], (width - 1) * scale)
+    assert np.isclose(points_["x"].max(), (width - 1) * scale)
+
+    shapes_, points_, cells_ = _export("remove")
+    assert [g["type"] for g in shapes_] == ["Polygon", "MultiPolygon"]
+    assert len(shapes_[1]["coordinates"]) == 1
+    assert len(points_) == 2  # points that are not part of a shape are removed one by one
+    assert cells_["cell"].unique().to_list() == ["a"]
+    assert "x_previous" in points_.columns
+
+    shapes_, points_, cells_ = _export("part-remove")
+    # the partly outside square has 2 corners left, which is not a polygon; the line keeps 2 of its 3 points
+    assert [g["type"] for g in shapes_] == ["Polygon", "MultiPolygon", "LineString"]
+    # the closed outline of cell b keeps 3 of its 5 rows, cell c is outside
+    assert cells_["cell"].to_list() == ["a"] * 5 + ["b"] * 3
+    assert len(points_) == 2
+
+    with pytest.raises(ValueError, match="Invalid clip value"):
+        obj.write(write_attached=True, clip="unknown", overwrite=True)
+
+
+def test_valis_cli_export_with_app_arguments(tmp_path: Path) -> None:
+    """The write command of the image2image app runs, also for several projects in parallel."""
+    pytest.importorskip("image2image_valis")
+    import subprocess
+
+    def _run(*args: str) -> subprocess.CompletedProcess:
+        # a separate process, as in the app
+        command = [sys.executable, "-c", "from image2image_reg.cli import main; main()", "--debug", "valis", *args]
+        return subprocess.run(command, capture_output=True, text=True, timeout=300, check=False)
+
+    projects = []
+    for name in ("one", "two"):
+        directory = tmp_path / name
+        obj, _ = _review_project(directory, [_crop(_blob_tissue()), _crop(_blob_tissue(), 9, -6)], reference="s0")
+        points = directory / "points.csv"
+        points.write_text("x,y\n10,10\n-50,10\n")
+        obj.add_attachment_points("s0", "points", points, pixel_size=PIXEL_SIZE)
+        obj.save()
+        projects.append(obj)
+    args = ["write", "-p", str(projects[0].project_dir), "-p", str(projects[1].project_dir)]
+    args += ["--no_write_not_registered", "--write_registered", "--write_attached", "--no_write_merged"]
+    args += ["--no_remove_merged", "--no_as_uint8", "--rename", "--clip", "remove", "-j", "2"]
+    args += ["--native_resolution", "--overwrite"]
+
+    # exporting a project that is not registered is a failure
+    assert _run(*args).returncode == 1
+
+    for obj in projects:
+        obj.register()
+        (obj.project_dir / "Images").mkdir(exist_ok=True)
+        (obj.project_dir / "Images" / "points.csv").write_text("stale")  # --overwrite must reach the workers
+    result = _run(*args)
+    assert result.returncode == 0, result.stderr
+    for obj in projects:
+        assert len(list((obj.project_dir / "Images").glob("*.ome.tiff"))) == 2
+        assert len(_read_xy_csv(obj.project_dir / "Images" / "points.csv")) == 1
+
+
+def test_valis_cli_apply_writes_suffixed_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`valis apply` into the directory of the files keeps the originals and adds the suffix to every output."""
+    pytest.importorskip("image2image_valis")
+    from click.testing import CliRunner
+
+    from image2image_reg.cli.valis import valis
+
+    obj, paths = _review_project(tmp_path, [_crop(_blob_tissue()), _crop(_blob_tissue(), 9, -6)], reference="s0")
+    obj.register()
+    monkeypatch.chdir(tmp_path / "slides")
+    points = tmp_path / "slides" / "points.csv"
+    points.write_text("x,y\n10,10\n-50,10\n")
+    args = ["apply", "-p", str(obj.project_dir), "-a", "s0", "-f", str(points), "-f", str(paths[0]), "-s", "2.0"]
+    result = CliRunner().invoke(valis, [*args, "--clip", "part-remove"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert points.read_text() == "x,y\n10,10\n-50,10\n"
+    assert len(_read_xy_csv(tmp_path / "slides" / "points_transformed.csv")) == 1
+    assert (tmp_path / "slides" / "s0_transformed.ome.tiff").exists()
+
+    result = CliRunner().invoke(valis, [*args, "--suffix", ""])
+    assert isinstance(result.exception, ValueError)
+
+
+def test_valis_from_path_without_config(tmp_path: Path) -> None:
+    """A `.valis` directory without a configuration is loaded as an empty project."""
+    pytest.importorskip("image2image_valis")
+    from image2image_reg.workflows.valis import ValisReg
+
+    (tmp_path / "empty.valis").mkdir()
+    assert not ValisReg.from_path(tmp_path / "empty.valis").modalities
+
+
+def test_valis_export_as_uint8(tmp_path: Path) -> None:
+    """Registered, attached and merged images are rescaled to uint8, also when merging mixed data types."""
+    pytest.importorskip("image2image_valis")
+    import tifffile
+
+    big = _blob_tissue()
+    narrow = _crop(big, 9, -6) // 257
+    obj, paths = _review_project(tmp_path, [_crop(big), narrow.astype(np.uint8)], reference="s0")
+    attached = _write(tmp_path / "slides" / "extra.ome.tiff", _crop(big), PIXEL_SIZE)
+    obj.add_attachment_images("s0", "extra", attached)
+    obj.add_merge_modalities("both", ["s0", "s1"])
+    obj.save()
+    obj.register()
+    written = {Path(p).name: Path(p) for p in obj.write(write_attached=True, remove_merged=False, as_uint8=True)}
+    assert set(written) == {"s0.ome.tiff", "s1.ome.tiff", "extra.ome.tiff", "both_merged-registered.ome.tiff"}
+    for path in written.values():
+        assert tifffile.imread(path).dtype == np.uint8, path
+
+    # the reference is not moved, so its pixels are the rescaled source pixels
+    source = _read(paths[0])
+    expected = (source - source.min()) / (source.max() - source.min()) * 255
+    for name in ("s0.ome.tiff", "extra.ome.tiff"):
+        np.testing.assert_allclose(_read(written[name]), expected, atol=1)
+    np.testing.assert_allclose(_read(written["both_merged-registered.ome.tiff"])[0], expected, atol=1)
+    # images that are uint8 already are not rescaled
+    assert _read(written["s1.ome.tiff"]).max() <= narrow.max() + 1
+
+
+def test_uint8_reader_scales_each_channel() -> None:
+    """Every channel uses its own range; constant channels and missing values become 0."""
+    pytest.importorskip("image2image_valis")
+    from image2image_valis.io import ArrayReader
+
+    from image2image_reg.valis.transform import _as_uint8_reader
+
+    ramp = np.linspace(0, 1, 100 * 80, dtype=np.float32).reshape(100, 80)
+    image = np.stack([ramp * 10 - 5, ramp * 4000, np.full_like(ramp, 7)], axis=-1)
+    image[3, 4, 0] = np.nan
+    reader = _as_uint8_reader(ArrayReader(image), True)
+    out = reader.read_region(0, 0, 0, 80, 100)
+    assert out.dtype == reader.dtype == np.uint8
+    assert out[3, 4, 0] == 0
+    np.testing.assert_allclose(out[50:, :, 0], ramp[50:] * 255, atol=1)
+    np.testing.assert_allclose(out[..., 1], ramp * 255, atol=1)
+    assert not out[..., 2].any()
+
+
+def test_valis_export_native_resolution(tmp_path: Path) -> None:
+    """Images with another pixel size than the reference are also written at their own pixel size."""
+    pytest.importorskip("image2image_valis")
+    import cv2
+    from image2image_valis.io import get_reader
+
+    big = _blob_tissue()
+    fine, coarse = _crop(big), _crop(big, 9, -6)
+    coarse = cv2.resize(coarse, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    slides = [
+        ("s0", _write(tmp_path / "slides" / "s0.ome.tiff", fine, PIXEL_SIZE), PIXEL_SIZE),
+        ("s1", _write(tmp_path / "slides" / "s1.ome.tiff", coarse, PIXEL_SIZE * 2), PIXEL_SIZE * 2),
+    ]
+    obj = _valis(tmp_path, slides)
+    obj.save()
+    obj.register()
+    assert {Path(p).name for p in obj.write()} == {"s0.ome.tiff", "s1.ome.tiff"}
+
+    # existing files are kept and only the missing native image is written
+    written = [Path(p) for p in obj.write(write_native_resolution=True)]
+    assert [path.name for path in written] == ["s1_native.ome.tiff"]
+    with get_reader(written[0]) as reader:
+        assert reader.pixel_size_um == pytest.approx(PIXEL_SIZE * 2)
+    native = _read(written[0])
+    registered = _read(written[0].with_name("s1.ome.tiff"))
+    assert native.shape == tuple(round(size / 2) for size in registered.shape)
+    resized = cv2.resize(registered, native.shape[::-1], interpolation=cv2.INTER_AREA)
+    inner = (slice(20, -20), slice(20, -20))
+    assert np.corrcoef(native[inner].ravel(), resized[inner].ravel())[0, 1] > 0.98
+
+
+def test_valis_export_never_overwrites_the_source(tmp_path: Path, warnings_log: list[str]) -> None:
+    """`overwrite` must not replace an attached file that is located in the output directory."""
+    pytest.importorskip("image2image_valis")
+
+    obj, _ = _review_project(tmp_path, [_crop(_blob_tissue()), _crop(_blob_tissue(), 9, -6)], reference="s0")
+    points = Path(obj.image_dir) / "points.csv"
+    points.parent.mkdir(parents=True, exist_ok=True)
+    points.write_text("x,y\n10,10\n")
+    obj.add_attachment_points("s0", "points", points, pixel_size=PIXEL_SIZE)
+    obj.save()
+    obj.register()
+    obj.write(write_registered=False, write_attached=True, overwrite=True)
+    assert points.read_text() == "x,y\n10,10\n"
+    assert any("would overwrite the source" in message for message in warnings_log)

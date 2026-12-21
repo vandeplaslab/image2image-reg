@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import typing as ty
+from functools import partial
 from pathlib import Path
 
 import click
@@ -26,12 +27,15 @@ from image2image_reg.cli._common import (
     attach_points_,
     attach_shapes_,
     attach_to_,
+    clip_,
     files_,
     fmt_,
     has_i2i,
     modality_multi_,
     modality_single_,
     n_parallel_,
+    native_resolution_,
+    normalize_write_attached,
     output_dir_,
     output_dir_current_,
     overwrite_,
@@ -41,6 +45,7 @@ from image2image_reg.cli._common import (
     project_path_single_,
     remove_merged_,
     rename_,
+    run_per_project,
     viewer_,
     write_,
     write_attached_,
@@ -356,6 +361,8 @@ if is_installed("image2image_valis"):
     @parallel_mode_
     @n_parallel_
     @as_uint8_
+    @native_resolution_
+    @clip_
     @rename_
     @remove_merged_
     @write_merged_
@@ -376,7 +383,9 @@ if is_installed("image2image_valis"):
         write_merged: bool,
         remove_merged: bool,
         rename: bool,
+        clip: str,
         as_uint8: bool | None,
+        native_resolution: bool,
         n_parallel: int,
         parallel_mode: str,
         viewer: bool,
@@ -393,7 +402,9 @@ if is_installed("image2image_valis"):
             write_merged=write_merged,
             remove_merged=remove_merged,
             rename=rename,
+            clip=clip,
             as_uint8=as_uint8,
+            native_resolution=native_resolution,
             n_parallel=n_parallel,
             parallel_mode=parallel_mode,
             viewer=viewer,
@@ -410,7 +421,9 @@ if is_installed("image2image_valis"):
         write_merged: bool,
         remove_merged: bool,
         rename: bool,
+        clip: str,
         as_uint8: bool | None,
+        native_resolution: bool,
         n_parallel: int = 1,
         viewer: bool = False,
         overwrite: bool = False,
@@ -430,7 +443,9 @@ if is_installed("image2image_valis"):
                 write_merged=write_merged,
                 remove_merged=remove_merged,
                 rename=rename,
+                clip=clip,
                 as_uint8=as_uint8,
+                write_native_resolution=native_resolution,
                 n_parallel=n_parallel,
                 overwrite=overwrite,
             )
@@ -448,15 +463,15 @@ if is_installed("image2image_valis"):
         write_merged: bool = True,
         remove_merged: bool = True,
         rename: bool = False,
+        clip: str = "ignore",
         as_uint8: bool | None = False,
+        native_resolution: bool = False,
         n_parallel: int = 1,
         parallel_mode: str = "outer",
         viewer: bool = False,
         overwrite: bool = False,
     ) -> None:
         """Register images."""
-        from mpire import WorkerPool
-
         print_parameters(
             Parameter("Project directory", "-p/--project_dir", paths),
             Parameter("Write images", "--write/--no_write", write_images),
@@ -467,66 +482,39 @@ if is_installed("image2image_valis"):
                 "--write_not_registered/--no_write_not_registered",
                 write_not_registered,
             ),
+            Parameter("Write attached modalities", "--write_attached/--no_write_attached", write_attached),
             Parameter("Write merged images", "--write_merged/--no_write_merged", write_merged),
             Parameter("Remove merged images", "--remove_merged/--no_remove_merged", remove_merged),
+            Parameter("Rename", "--rename/--no_rename", rename),
+            Parameter("Clip", "--clip", clip),
             Parameter("Write images as uint8", "--as_uint8/--no_as_uint8", as_uint8),
-            Parameter("Number of parallel actions", "-n/--n_parallel", n_parallel),
-            Parameter("Overwrite", "-W/--overwrite", overwrite),
+            Parameter("Number of parallel actions", "-j/--n_parallel", n_parallel),
+            Parameter(
+                "Write images in native resolution", "--native_resolution/--no_native_resolution", native_resolution
+            ),
+            Parameter("Overwrite", "-O/--overwrite", overwrite),
         )
 
-        errors: list[str] = []
+        worker = partial(
+            _valis_register,
+            write_images=write_images,
+            fmt=fmt,
+            write_registered=write_registered,
+            write_not_registered=write_not_registered,
+            write_attached=write_attached,
+            write_merged=write_merged,
+            remove_merged=remove_merged,
+            rename=rename,
+            clip=clip,
+            as_uint8=as_uint8,
+            native_resolution=native_resolution,
+            viewer=viewer,
+            overwrite=overwrite,
+        )
         with MeasureTimer() as timer:
-            if n_parallel > 1 and len(paths) > 1 and parallel_mode == "outer":
-                with WorkerPool(n_parallel) as pool:
-                    for path in pool.imap(
-                        _valis_register,
-                        [
-                            (
-                                path,
-                                write_images,
-                                fmt,
-                                write_registered,
-                                write_not_registered,
-                                write_attached,
-                                write_merged,
-                                remove_merged,
-                                rename,
-                                as_uint8,
-                                viewer,
-                                overwrite,
-                            )
-                            for path in paths
-                        ],
-                    ):
-                        logger.info(f"Finished processing {path} in {timer(since_last=True)}")
-            else:
-                for path in paths:
-                    # try:
-                    _valis_register(
-                        path,
-                        write_images,
-                        fmt,
-                        write_registered,
-                        write_not_registered,
-                        write_attached,
-                        write_merged,
-                        remove_merged,
-                        rename,
-                        as_uint8,
-                        n_parallel=n_parallel,
-                        viewer=viewer,
-                        overwrite=overwrite,
-                    )
-                    logger.info(f"Finished processing {path} in {timer(since_last=True)}")
-                    # except Exception:
-                    #     logger.exception(f"Failed to process {path}.")
-                    #     errors.append(path)
-                    # reraise_exception_if_debug(exc)
-                if errors:
-                    errors_str = "\n- ".join(errors)
-                    logger.error(f"Failed to register the following projects: {errors_str}")
+            failed = run_per_project(worker, paths, n_parallel, parallel_mode, "register")
         logger.info(f"Finished registering all projects in {timer()}.")
-        if errors:
+        if failed:
             return exit_with_error()
         return None
 
@@ -535,6 +523,8 @@ if is_installed("image2image_valis"):
     @parallel_mode_
     @n_parallel_
     @as_uint8_
+    @native_resolution_
+    @clip_
     @rename_
     @remove_merged_
     @write_merged_
@@ -559,7 +549,9 @@ if is_installed("image2image_valis"):
         write_merged: bool,
         remove_merged: bool,
         rename: bool,
+        clip: str,
         as_uint8: bool | None,
+        native_resolution: bool,
         n_parallel: int,
         parallel_mode: str,
         viewer: bool,
@@ -578,7 +570,9 @@ if is_installed("image2image_valis"):
             write_merged=write_merged,
             remove_merged=remove_merged,
             rename=rename,
+            clip=clip,
             as_uint8=as_uint8,
+            native_resolution=native_resolution,
             n_parallel=n_parallel,
             parallel_mode=parallel_mode,
             viewer=viewer,
@@ -597,25 +591,24 @@ if is_installed("image2image_valis"):
         write_merged: bool = True,
         remove_merged: bool = True,
         rename: bool = True,
+        clip: str = "ignore",
         as_uint8: bool | None = False,
+        native_resolution: bool = False,
         n_parallel: int = 1,
         parallel_mode: str = "outer",
         viewer: bool = False,
         overwrite: bool = False,
     ) -> None:
         """Register images."""
-        from mpire import WorkerPool
-
         if not write_merged:
             remove_merged = False
-        if any(v is not None for v in [write_attached_images, write_attached_shapes, write_attached_points]):
-            write_attached = False
-        if write_attached:
-            write_attached_shapes = write_attached_points = write_attached_images = True
+        write_attached, write_attached_images, write_attached_shapes, write_attached_points = normalize_write_attached(
+            write_attached, write_attached_images, write_attached_shapes, write_attached_points
+        )
 
         print_parameters(
             Parameter("Project directory", "-p/--project_dir", paths),
-            Parameter("Number of parallel actions", "-n/--n_parallel", n_parallel),
+            Parameter("Number of parallel actions", "-j/--n_parallel", n_parallel),
             Parameter("Output format", "-f/--fmt", fmt),
             Parameter("Write registered images", "--write_registered/--no_write_registered", write_registered),
             Parameter(
@@ -626,55 +619,38 @@ if is_installed("image2image_valis"):
             Parameter("Write attached modalities", "--write_attached/--no_write_attached", write_attached),
             Parameter("Write merged images", "--write_merged/--no_write_merged", write_merged),
             Parameter("Remove merged images", "--remove_merged/--no_remove_merged", remove_merged),
+            Parameter("Rename", "--rename/--no_rename", rename),
+            Parameter("Clip", "--clip", clip),
             Parameter("Write images as uint8", "--as_uint8/--no_as_uint8", as_uint8),
-            Parameter("Overwrite", "-W/--overwrite", overwrite),
+            Parameter(
+                "Write images in native resolution", "--native_resolution/--no_native_resolution", native_resolution
+            ),
+            Parameter("Overwrite", "-O/--overwrite", overwrite),
         )
 
+        worker = partial(
+            _valis_export,
+            fmt=fmt,
+            write_registered=write_registered,
+            write_not_registered=write_not_registered,
+            write_attached_images=write_attached_images,
+            write_attached_shapes=write_attached_shapes,
+            write_attached_points=write_attached_points,
+            write_merged=write_merged,
+            remove_merged=remove_merged,
+            rename=rename,
+            clip=clip,
+            as_uint8=as_uint8,
+            native_resolution=native_resolution,
+            viewer=viewer,
+            overwrite=overwrite,
+        )
         with MeasureTimer() as timer:
-            if n_parallel > 1 and len(paths) > 1 and parallel_mode == "outer":
-                with WorkerPool(n_parallel) as pool:
-                    for path in pool.imap(
-                        _valis_export,
-                        [
-                            (
-                                path,
-                                fmt,
-                                write_registered,
-                                write_not_registered,
-                                write_attached_images,
-                                write_attached_shapes,
-                                write_attached_points,
-                                write_merged,
-                                remove_merged,
-                                rename,
-                                as_uint8,
-                                viewer,
-                                overwrite,
-                            )
-                            for path in paths
-                        ],
-                    ):
-                        logger.info(f"Finished processing {path} in {timer(since_last=True)}")
-            else:
-                for path in paths:
-                    _valis_export(
-                        path,
-                        fmt,
-                        write_registered,
-                        write_not_registered,
-                        write_attached_images,
-                        write_attached_shapes,
-                        write_attached_points,
-                        write_merged,
-                        remove_merged,
-                        rename,
-                        as_uint8,
-                        n_parallel=n_parallel,
-                        viewer=viewer,
-                        overwrite=overwrite,
-                    )
-                    logger.info(f"Finished processing {path} in {timer(since_last=True)}")
+            failed = run_per_project(worker, paths, n_parallel, parallel_mode, "export")
         logger.info(f"Finished exporting all projects in {timer()}.")
+        if failed:
+            return exit_with_error()
+        return None
 
     def _valis_export(
         path: PathLike,
@@ -687,11 +663,14 @@ if is_installed("image2image_valis"):
         write_merged: bool,
         remove_merged: bool,
         rename: bool,
+        clip: str,
         as_uint8: bool | None,
+        native_resolution: bool,
         n_parallel: int = 1,
         viewer: bool = False,
         overwrite: bool = False,
-    ) -> PathLike:
+    ) -> bool:
+        """Export one project and return whether it succeeded (`run_per_project` worker)."""
         from image2image_reg.cli.elastix import open_in_viewer
         from image2image_reg.workflows import ValisReg
 
@@ -699,7 +678,7 @@ if is_installed("image2image_valis"):
         obj.set_logger()
         if not obj.is_registered:
             warning_msg(f"Project {obj.name} is not registered.")
-            return path
+            return False
         obj.write(
             fmt=fmt,
             write_registered=write_registered,
@@ -710,13 +689,15 @@ if is_installed("image2image_valis"):
             write_merged=write_merged,
             remove_merged=remove_merged,
             rename=rename,
+            clip=clip,
             as_uint8=as_uint8,
+            write_native_resolution=native_resolution,
             n_parallel=n_parallel,
             overwrite=overwrite,
         )
         if has_i2i and viewer:
             open_in_viewer(obj.project_dir)
-        return path
+        return True
 
     @click.option(
         "-S",
@@ -728,6 +709,7 @@ if is_installed("image2image_valis"):
         multiple=False,
         required=True,
     )
+    @clip_
     @pixel_size_opt_
     @as_uint8_
     @output_dir_current_
@@ -749,10 +731,11 @@ if is_installed("image2image_valis"):
         output_dir: str,
         as_uint8: bool | None,
         pixel_size: float | None,
+        clip: str,
         suffix: str,
     ) -> None:
         """Transform image, mask, points or GeoJSON data using transformation file."""
-        transform_runner(files, project_dir, attached_to, output_dir, as_uint8, pixel_size, suffix)
+        transform_runner(files, project_dir, attached_to, output_dir, as_uint8, pixel_size, clip, suffix)
 
     def transform_runner(
         files: ty.Sequence[str],
@@ -761,6 +744,7 @@ if is_installed("image2image_valis"):
         output_dir: str,
         as_uint8: bool | None = None,
         pixel_size: float | None = None,
+        clip: str = "ignore",
         suffix: str = "_transformed",
     ) -> None:
         """Apply transformation."""
@@ -773,6 +757,7 @@ if is_installed("image2image_valis"):
             Parameter("Output directory", "-o/--output_dir", output_dir),
             Parameter("Write images as uint8", "--as_uint8/--no_as_uint8", as_uint8),
             Parameter("Pixel size", "-s/--pixel_size", pixel_size),
+            Parameter("Clip", "--clip", clip),
             Parameter("Suffix", "-S/--suffix", suffix),
         )
 
@@ -783,7 +768,7 @@ if is_installed("image2image_valis"):
             output_dir=output_dir,
             as_uint8=as_uint8,
             pixel_size=pixel_size,
-            # crop=crop,
+            clip=clip,
             suffix=suffix,
         )
 

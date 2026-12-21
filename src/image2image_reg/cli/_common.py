@@ -43,9 +43,16 @@ as_uint8_ = click.option(
     "-u/-U",
     "--as_uint8/--no_as_uint8",
     help="Downcast the image data format to uint8 which will substantially reduce the size of the files (unless it's"
-    " already in uint8...). Not applied by the Valis workflow, which keeps the data type.",
+    " already in uint8...).",
     is_flag=True,
     default=None,
+    show_default=True,
+)
+native_resolution_ = click.option(
+    "--native_resolution/--no_native_resolution",
+    help="Also write registered source images at their native resolution.",
+    is_flag=True,
+    default=False,
     show_default=True,
 )
 original_size_ = click.option(
@@ -479,7 +486,9 @@ def run_per_project(
     list[PathLike]
         Projects that failed. One failing project does not stop the others.
     """
+    from koyo.system import IS_MAC
     from mpire import WorkerPool
+    from mpire.context import DEFAULT_START_METHOD
 
     failed: list[PathLike] = []
     with MeasureTimer() as timer:
@@ -492,7 +501,8 @@ def run_per_project(
 
         if n_parallel > 1 and len(paths) > 1 and parallel_mode == "outer":
             logger.trace(f"Running {n_parallel} actions in parallel.")
-            with WorkerPool(n_parallel) as pool:
+            # mpire forks by default (ignoring `set_start_method`), which crashes the workers on macOS
+            with WorkerPool(n_parallel, start_method="spawn" if IS_MAC else DEFAULT_START_METHOD) as pool:
                 # each job is only (path, n_parallel); everything else is bound to `worker` by keyword
                 jobs = [(path, 1) for path in paths]
                 for path, success in pool.imap(partial(_run_project, worker), jobs):

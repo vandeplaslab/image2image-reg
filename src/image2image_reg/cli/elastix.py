@@ -35,6 +35,7 @@ from image2image_reg.cli._common import (
     modality_multi_,
     modality_single_,
     n_parallel_,
+    native_resolution_,
     normalize_write_attached,
     open_in_viewer,
     original_size_,
@@ -75,13 +76,6 @@ if ty.TYPE_CHECKING:
 final_ = click.option(
     "--final/--no_final",
     help="Export final transformations (include all pre-processing and post-processing transformations).",
-    is_flag=True,
-    default=False,
-    show_default=True,
-)
-native_resolution_ = click.option(
-    "--native_resolution/--no_native_resolution",
-    help="Also write registered source images at their native resolution.",
     is_flag=True,
     default=False,
     show_default=True,

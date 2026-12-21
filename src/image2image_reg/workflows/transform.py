@@ -103,8 +103,9 @@ def transform_valis(
     tile_size: int = 512,
     crop: str | bool | ValisCrop | None = None,  # None: the crop the project was exported with
     pixel_size: float | None = None,
-):
-    """Transform files using Valis."""
+    clip: str = "ignore",
+) -> list[Path]:
+    """Transform files using Valis and write them to `<output_dir>/<name><suffix><ext>`, replacing existing files."""
     from image2image_io.readers import get_simple_reader
 
     from image2image_reg.valis.transform import (
@@ -128,8 +129,11 @@ def transform_valis(
         raise ValueError(f"Modality {attached_to} not found in project")
     attached_to_modality = project.modalities[attached_to]
 
+    files_: list[Path] = []
     for file in files:
         file = Path(file)
+        if not suffix and file.resolve().parent == output_dir.resolve():
+            raise ValueError(f"Transforming '{file}' would overwrite it. Use a suffix or another output directory.")
         try:
             reader = get_simple_reader(file, init_pyramid=False, auto_pyramid=False)
         except Exception as e:
@@ -137,14 +141,17 @@ def transform_valis(
             continue
 
         if reader.reader_type == "image":
-            transform_attached_image(
+            files_ += transform_attached_image(
                 project.registrar,
                 attached_to_modality.path,
                 [file],
                 output_dir=output_dir,
                 crop=crop,
+                non_rigid=project.non_rigid_registration,
                 as_uint8=as_uint8,
                 tile_size=tile_size,
+                overwrite=True,
+                name_suffix=suffix,
             )
         elif reader.reader_type == "points":
             if pixel_size is None:
@@ -152,14 +159,18 @@ def transform_valis(
                     "You did not specify pixel size, using 1.0 as default. This warning can be ignored if the value"
                     " is actually 1.0.",
                 )
-            transform_attached_points(
+            files_ += transform_attached_points(
                 project.registrar,
                 attached_to_modality.path,
                 [file],
                 output_dir=output_dir,
                 source_pixel_size=pixel_size or 1.0,
                 crop=crop,
-                suffix=suffix,
+                non_rigid=project.non_rigid_registration,
+                suffix=suffix or "_original",
+                overwrite=True,
+                clip=clip,
+                name_suffix=suffix,
             )
         elif reader.reader_type == "shapes":
             if pixel_size is None:
@@ -167,12 +178,18 @@ def transform_valis(
                     "You did not specify pixel size, using 1.0 as default. This warning can be ignored if the value"
                     " is actually 1.0.",
                 )
-            transform_attached_shapes(
+            files_ += transform_attached_shapes(
                 project.registrar,
                 attached_to_modality.path,
                 [file],
                 output_dir=output_dir,
                 source_pixel_size=pixel_size or 1.0,
                 crop=crop,
+                non_rigid=project.non_rigid_registration,
                 suffix=suffix,
+                overwrite=True,
+                clip=clip,
             )
+        else:
+            logger.error("Unknown reader type")
+    return files_
