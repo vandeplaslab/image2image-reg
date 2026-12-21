@@ -128,6 +128,7 @@ def transform_valis(
     if attached_to not in project.modalities:
         raise ValueError(f"Modality {attached_to} not found in project")
     attached_to_modality = project.modalities[attached_to]
+    protected = project._get_source_files()
 
     files_: list[Path] = []
     for file in files:
@@ -151,6 +152,7 @@ def transform_valis(
                 as_uint8=as_uint8,
                 tile_size=tile_size,
                 overwrite=True,
+                protected=protected,
                 name_suffix=suffix,
             )
         elif reader.reader_type == "points":
@@ -169,6 +171,7 @@ def transform_valis(
                 non_rigid=project.non_rigid_registration,
                 suffix=suffix or "_original",
                 overwrite=True,
+                protected=protected,
                 clip=clip,
                 name_suffix=suffix,
             )
@@ -188,6 +191,7 @@ def transform_valis(
                 non_rigid=project.non_rigid_registration,
                 suffix=suffix,
                 overwrite=True,
+                protected=protected,
                 clip=clip,
             )
         else:

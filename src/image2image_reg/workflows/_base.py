@@ -360,6 +360,20 @@ class Workflow:
         directory.mkdir(exist_ok=True, parents=True)
         return directory
 
+    def _get_source_files(self) -> set[Path]:
+        """Return the resolved paths of the images, shapes and points used by the project; never overwritten."""
+        sources = [modality.path for modality in self.modalities.values()]
+        for attached in (*self.attachment_shapes.values(), *self.attachment_points.values()):
+            sources.extend(attached["files"])
+        return {Path(source).resolve() for source in sources}
+
+    def _is_source_file(self, path: Path) -> bool:
+        """Check whether an output would replace one of the files used by the project."""
+        if not path.exists() or path.resolve() not in self._get_source_files():
+            return False
+        logger.warning(f"Not writing '{path}' as it would overwrite a source file.")
+        return True
+
     def set_logger(self) -> None:
         """Setup logger."""
         import sys

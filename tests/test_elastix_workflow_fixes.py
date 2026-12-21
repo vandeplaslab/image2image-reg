@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import tifffile
 
+from image2image_reg.elastix.transform import transform_attached_point
 from image2image_reg.elastix.transform_sequence import TransformSequence
 from image2image_reg.elastix.transform_utils import identity_elx_transform
 from image2image_reg.models import Export, Preprocessing
@@ -162,6 +163,26 @@ def test_export_overwrite_replaces_attachments_made_with_other_clip(tmp_path, im
         assert obj._export_attachment_points(clip="part-remove") == []
         assert obj._export_attachment_points(clip="part-remove", overwrite=True) == [path]
     assert len(path.read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize(
+    ("columns", "clip", "expected"),
+    [
+        ("x,y", "ignore", "aaaaabb"),
+        ("x,y", "remove", "aaaabb"),
+        ("x,y", "part-remove", "aaaabb"),
+        ("vertex_x,vertex_y", "remove", ""),
+        ("vertex_x,vertex_y", "part-remove", "aaaa"),
+    ],
+)
+def test_clip_groups_only_vertices(tmp_path, columns, clip, expected):
+    """Points labelled with a cell (e.g. transcripts) are clipped one by one, vertices as shapes."""
+    points = tmp_path / "points.csv"
+    rows = ["a,10,20", "a,20,20", "a,20,30", "a,10,30", "a,5000,30", "b,10,20", "b,20,20"]
+    points.write_text("\n".join([f"cell_id,{columns}", *rows]))
+    transform_seq = _to_transform_sequence([identity_elx_transform((160, 128), (1.0, 1.0))])
+    output = transform_attached_point(transform_seq, points, 1.0, tmp_path / "output.csv", clip=clip)
+    assert "".join(line[0] for line in output.read_text().splitlines()[1:]) == expected
 
 
 def test_export_never_overwrites_source_files(tmp_path, images):

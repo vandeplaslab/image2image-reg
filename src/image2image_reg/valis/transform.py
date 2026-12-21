@@ -92,17 +92,20 @@ def _clip_xy(xy: np.ndarray, clip: str, size: np.ndarray) -> tuple[np.ndarray, n
     raise ValueError(f"Invalid clip value: {clip}")
 
 
-def _filter_points(df: pl.DataFrame, inside: np.ndarray, clip: str) -> pl.DataFrame:
+def _filter_points(df: pl.DataFrame, inside: np.ndarray, clip: str, x_key: str) -> pl.DataFrame:
     """Remove the points that are not `inside` of the registered image.
 
-    When the points outline shapes (several rows per cell/shape), `remove` drops every shape that is partly outside and
-    `part-remove` drops the shapes that are left with fewer than 3 points.
+    When the points outline shapes (`vertex_x` coordinates with several rows per cell/shape), `remove` drops every shape
+    that is partly outside and `part-remove` drops the shapes that are left with fewer than 3 points. Other points are
+    removed one by one, even if they are labelled with a cell (e.g. transcripts).
     """
     import polars as pl
 
     df = df.with_columns(pl.Series("__inside__", inside))
     keep = pl.col("__inside__")
-    group_by = next((key for key in ("cell", "cell_id", "shape", "shape_name") if key in df.columns), None)
+    group_by = None
+    if x_key == "vertex_x":
+        group_by = next((key for key in ("cell", "cell_id", "shape", "shape_name") if key in df.columns), None)
     if group_by is not None and df[group_by].n_unique() != len(df):
         all_inside = keep.all().over(group_by)
         keep = all_inside if clip == "remove" else all_inside | (keep & (keep.sum().over(group_by) > 2))
@@ -204,12 +207,16 @@ def _as_uint8_reader(reader: SlideReader, as_uint8: bool | None) -> SlideReader:
     return ty.cast("SlideReader", _Uint8Reader(reader))
 
 
-def _can_write(output_path: Path, source_path: PathLike, overwrite: bool) -> bool:
-    """Return whether an output should be written; the file it is made from is never overwritten."""
+def _can_write(output_path: Path, source_path: PathLike, overwrite: bool, protected: ty.Collection[Path] = ()) -> bool:
+    """Return whether an output should be written.
+
+    The file it is made from and the `protected` files (resolved paths) are never overwritten.
+    """
     if not output_path.exists():
         return True
-    if output_path.resolve() == Path(source_path).resolve():
-        logger.warning(f"Not writing '{output_path}' as it would overwrite the source file.")
+    resolved = output_path.resolve()
+    if resolved == Path(source_path).resolve() or resolved in protected:
+        logger.warning(f"Not writing '{output_path}' as it would overwrite a source file.")
         return False
     if not overwrite:
         logger.trace(f"File {output_path} already exists. Moving on...")
@@ -262,6 +269,7 @@ def transform_registered_image(
     overwrite: bool = False,
     paths: list[PathLike] | None = None,
     write_native_resolution: bool = False,
+    protected: ty.Collection[Path] = (),
 ) -> list[Path]:
     """Warp registered slides and write them as OME-TIFF files.
 
@@ -294,6 +302,8 @@ def transform_registered_image(
     write_native_resolution : bool
         Also write `<name>_native.ome.tiff` at the pixel size of the source image, when it is known and differs from
         the pixel size of the registered image.
+    protected : Collection[Path]
+        Resolved paths of files that are never overwritten, e.g. the other inputs of the project.
 
     Returns
     -------
@@ -319,9 +329,9 @@ def transform_registered_image(
             filename = f"{name}.ome.tiff"
         output_filename = output_dir / filename
         native_filename = output_dir / f"{filename.removesuffix('.ome.tiff')}_native.ome.tiff"
-        write = _can_write(output_filename, path, overwrite)
+        write = _can_write(output_filename, path, overwrite, protected)
         downsample = _native_downsample(project, name) if write_native_resolution else None
-        write_native = downsample is not None and _can_write(native_filename, path, overwrite)
+        write_native = downsample is not None and _can_write(native_filename, path, overwrite, protected)
         if not write and not write_native:
             continue
         reader = _as_uint8_reader(project.open_reader(name), as_uint8)
@@ -357,6 +367,7 @@ def transform_attached_image(
     path_to_name_map: dict[Path, str] | None = None,
     overwrite: bool = False,
     name_suffix: str = "",
+    protected: ty.Collection[Path] = (),
 ) -> list[Path]:
     """Warp images attached to the slide at `source_path` with its transform and write them as OME-TIFF files.
 
@@ -380,7 +391,7 @@ def transform_attached_image(
         else:
             filename = f"{attached_name}{name_suffix}.ome.tiff"
         output_filename = output_dir / filename
-        if not _can_write(output_filename, path, overwrite):
+        if not _can_write(output_filename, path, overwrite, protected):
             continue
         logger.trace(f"Transforming {path} with the transform of {name}...")
         files.append(
@@ -412,12 +423,13 @@ def transform_attached_points(
     overwrite: bool = False,
     clip: str = "ignore",
     name_suffix: str = "",
+    protected: ty.Collection[Path] = (),
 ) -> list[Path]:
     """Transform point files (csv/tsv/txt/parquet) attached to the slide at `attach_to`.
 
     The original coordinates are kept in columns with `suffix` appended to their name; `name_suffix` is appended to the
     name of the file. `clip` (`ignore`, `clip`, `remove` or `part-remove`) sets what happens to points outside of the
-    registered image.
+    registered image. The `protected` files (resolved paths) are never overwritten.
     """
     import polars as pl
     from image2image_io.readers.points_reader import read_points
@@ -437,7 +449,7 @@ def transform_attached_points(
     for path in tqdm(paths, desc=f"Transforming points attached to {name}"):
         path = Path(path)
         output_path = output_dir / f"{path.stem}{name_suffix}{path.suffix}"
-        if not _can_write(output_path, path, overwrite):
+        if not _can_write(output_path, path, overwrite, protected):
             continue
 
         df = read_points(path, return_df=True)
@@ -456,7 +468,7 @@ def transform_attached_points(
             xy = xy * target_pixel_size
         df = _replace_column(df, xy[:, 0], xy[:, 1], x_key, y_key, suffix, replace=True)
         if inside is not None:
-            df = _filter_points(df, inside, clip)
+            df = _filter_points(df, inside, clip, x_key)
 
         if path.suffix in [".csv", ".txt", ".tsv"]:
             df.write_csv(output_path, separator="," if path.suffix == ".csv" else "\t")
@@ -479,10 +491,12 @@ def transform_attached_shapes(
     overwrite: bool = False,
     suffix: str = "_previous",
     clip: str = "ignore",
+    protected: ty.Collection[Path] = (),
 ) -> list[Path]:
     """Transform GeoJSON files attached to the slide at `attach_to`; outputs are named `<stem><suffix><ext>`.
 
     `clip` (`ignore`, `clip`, `remove` or `part-remove`) sets what happens to shapes outside of the registered image.
+    The `protected` files (resolved paths) are never overwritten.
     """
     from image2image_io.readers.shapes_reader import ShapesReader
     from image2image_valis.transform import warp_geojson
@@ -504,7 +518,7 @@ def transform_attached_shapes(
     for path in tqdm(paths, desc=f"Transforming shapes attached to {name}"):
         path = Path(path)
         output_path = output_dir / f"{path.stem}{suffix}{path.suffix}"
-        if not _can_write(output_path, path, overwrite):
+        if not _can_write(output_path, path, overwrite, protected):
             continue
         geojson_data = _clip_features(warp_geojson(ShapesReader(path).geojson_data, _transform), clip, size)
         if not is_px:

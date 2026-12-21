@@ -869,7 +869,7 @@ def test_valis_clip_modes(tmp_path: Path, pixel_size: float) -> None:
     shapes.write_text(json.dumps(features))
     points.write_text("x,y\n" + "\n".join(f"{x * scale},{y * scale}" for x, y in [(0, 0), (50, 50), (width + 9, 50)]))
     rows = [(name, *xy) for name, ring in zip("abc", (inside, partial, outside), strict=True) for xy in ring]
-    cells.write_text("cell,x,y\n" + "\n".join(f"{name},{x * scale},{y * scale}" for name, x, y in rows))
+    cells.write_text("cell,vertex_x,vertex_y\n" + "\n".join(f"{name},{x * scale},{y * scale}" for name, x, y in rows))
     obj.add_attachment_geojson("s0", "shapes", shapes, pixel_size=pixel_size)
     obj.add_attachment_points("s0", "points", [points, cells], pixel_size=pixel_size)
     obj.save()
@@ -1068,4 +1068,48 @@ def test_valis_export_never_overwrites_the_source(tmp_path: Path, warnings_log: 
     obj.register()
     obj.write(write_registered=False, write_attached=True, overwrite=True)
     assert points.read_text() == "x,y\n10,10\n"
-    assert any("would overwrite the source" in message for message in warnings_log)
+    assert any("would overwrite a source" in message for message in warnings_log)
+
+
+def test_valis_export_never_overwrites_other_inputs(tmp_path: Path) -> None:
+    """Outputs made from one input must not replace another input located in the output directory."""
+    pytest.importorskip("image2image_valis")
+
+    obj, _ = _review_project(tmp_path, [_crop(_blob_tissue()), _crop(_blob_tissue(), 9, -6)], reference="s0")
+    image_dir = Path(obj.image_dir)
+    points, other_points = image_dir / "points.csv", tmp_path / "other" / "points.csv"
+    other_points.parent.mkdir()
+    points.write_text("x,y\n10,10\n")
+    other_points.write_text("x,y\n99,99\n")
+    # same names as the exports of slide `s1` and of the merged images
+    image = _write(image_dir / "s1.ome.tiff", _crop(_blob_tissue()), PIXEL_SIZE)
+    merged = _write(image_dir / "group_merged-registered.ome.tiff", _crop(_blob_tissue()), PIXEL_SIZE)
+    obj.add_attachment_points("s0", "points", points, pixel_size=PIXEL_SIZE)
+    obj.add_attachment_points("s1", "other", other_points, pixel_size=PIXEL_SIZE)
+    obj.add_attachment_images("s0", "image", image)
+    obj.add_attachment_images("s0", "merged", merged)
+    obj.add_merge_modalities("group", ["s0", "s1"])
+    obj.save()
+    obj.register()
+    sources = (points, image, merged)
+    before = [path.read_bytes() for path in sources]
+
+    written = obj.write(rename=False, write_attached=True, write_merged=True, remove_merged=False, overwrite=True)
+    assert [Path(path).name for path in written] == ["s0.ome.tiff"]
+    assert [path.read_bytes() for path in sources] == before
+
+
+@pytest.mark.parametrize("clip", ["remove", "part-remove"])
+def test_valis_clip_keeps_points_labelled_with_a_cell(tmp_path: Path, clip: str) -> None:
+    """Points that share a cell label (e.g. transcripts) do not outline a shape and are removed one by one."""
+    pytest.importorskip("image2image_valis")
+    import polars as pl
+
+    obj, _ = _review_project(tmp_path, [_crop(_blob_tissue()), _crop(_blob_tissue(), 9, -6)], reference="s0")
+    points = tmp_path / "transcripts.csv"
+    points.write_text("cell_id,x,y\na,50,50\na,60,50\na,9000,50\nb,50,60\n")
+    obj.add_attachment_points("s0", "points", points, pixel_size=PIXEL_SIZE)
+    obj.save()
+    obj.register()
+    (path,) = obj.write(write_registered=False, write_attached=True, clip=clip)
+    assert pl.read_csv(path)["cell_id"].to_list() == ["a", "a", "b"]

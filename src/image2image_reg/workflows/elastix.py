@@ -1741,18 +1741,6 @@ class ElastixReg(Workflow):
             return True
         return output_mtime >= registration_mtime
 
-    def _is_source_file(self, path: Path) -> bool:
-        """Check whether an output would replace one of the files used by the project; such files are never written."""
-        if not path.exists():
-            return False
-        sources = [modality.path for modality in self.modalities.values()]
-        for attached in (*self.attachment_shapes.values(), *self.attachment_points.values()):
-            sources.extend(attached["files"])
-        if path.resolve() not in {Path(source).resolve() for source in sources}:
-            return False
-        logger.warning(f"Not writing '{path}' as it would overwrite a source file.")
-        return True
-
     def preview(
         self,
         pyramid: int = -1,

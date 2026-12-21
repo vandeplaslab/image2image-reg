@@ -370,6 +370,8 @@ def transform_attached_point(
     # read data
     path = Path(path)
     x_key, y_key, group_by = get_shape_columns(path)
+    if x_key != "vertex_x":  # only vertices outline shapes; other points can be labelled with a cell (e.g. transcripts)
+        group_by = None
     df = read_points(path, return_df=True)
     if x_key not in df.columns or y_key not in df.columns:
         raise ValueError(f"Invalid columns: {df.columns}")

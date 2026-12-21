@@ -600,6 +600,7 @@ class ValisReg(Workflow):
                 rename=rename,
                 paths=[self.modalities[name].path for name in names],
                 write_native_resolution=write_native_resolution,
+                protected=self._get_source_files(),
             )
         if paths:
             logger.info(f"Exported registered images in {timer()}")
@@ -621,6 +622,8 @@ class ValisReg(Workflow):
                 output_path = self.image_dir / f"{filename}.ome.tiff"
                 if output_path.exists() and not overwrite:
                     logger.trace(f"File {output_path} already exists. Moving on...")
+                    continue
+                if self._is_source_file(output_path):
                     continue
                 paths.append(
                     merge_registered_images(
@@ -661,6 +664,7 @@ class ValisReg(Workflow):
                     source_pixel_size=source_pixel_size,
                     clip=clip,
                     overwrite=overwrite,
+                    protected=self._get_source_files(),
                     non_rigid=self.non_rigid_registration,
                 )
                 paths.extend(paths_)
@@ -692,6 +696,7 @@ class ValisReg(Workflow):
                     source_pixel_size=source_pixel_size,
                     clip=clip,
                     overwrite=overwrite,
+                    protected=self._get_source_files(),
                     non_rigid=self.non_rigid_registration,
                 )
                 paths.extend(paths_)
@@ -742,6 +747,7 @@ class ValisReg(Workflow):
                     path_to_name_map=path_to_name_map,
                     rename=rename,
                     non_rigid=self.non_rigid_registration,
+                    protected=self._get_source_files(),
                 )
                 paths.extend(paths_)
         if paths:
