@@ -19,6 +19,7 @@ from image2image_reg.workflows.fiducial import (
     FiducialTransform,
     LandmarkFit,
     _Grid,
+    _temporary_path,
     detect_landmarks,
     fit_landmarks,
     load_landmarks,
@@ -322,3 +323,16 @@ def test_detect_landmarks_returns_matched_pixel_pairs(slides: tuple[Path, Path, 
         nonlinear_model="tps",
     )
     assert fit.transform.tps is not None
+
+
+def test_temporary_path_is_a_file_next_to_target_and_is_removed(tmp_path: Path) -> None:
+    target = tmp_path / "out.landmarks.csv"
+    with pytest.raises(RuntimeError), _temporary_path(target) as temporary:
+        temporary.write_text("partial", encoding="utf-8")
+        raise RuntimeError
+    assert temporary.parent == tmp_path
+    assert temporary.name.endswith(target.name)
+    assert not list(tmp_path.iterdir())
+
+    save_landmarks(target, [[0.0, 0.0]], [[1.0, 1.0]])
+    assert [p.name for p in tmp_path.iterdir()] == [target.name]

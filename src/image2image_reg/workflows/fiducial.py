@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import csv
 import json
+import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import TYPE_CHECKING
 
@@ -224,8 +225,7 @@ class FiducialTransform:
             if tuple(reader.image_shape[::-1]) != self.moving.size:
                 msg = "Moving image dimensions do not match the saved transform."
                 raise ValueError(msg)
-            with TemporaryDirectory(dir=output.parent) as tmp:
-                temporary = Path(tmp) / "registered.ome.tiff"
+            with _temporary_path(output) as temporary:
                 _write_registered_tiff(reader, self, temporary, tile_size)
                 if overwrite:
                     temporary.replace(output)
@@ -550,8 +550,7 @@ def save_landmarks(path: PathLike, reference: ArrayLike, moving: ArrayLike, erro
         raise ValueError(msg)
     errors = np.full(len(reference_px), np.nan) if errors is None else np.asarray(errors, dtype=np.float64)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=path.parent) as tmp:
-        temporary = Path(tmp) / path.name
+    with _temporary_path(path) as temporary:
         with temporary.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(_LANDMARK_COLUMNS)
@@ -605,9 +604,22 @@ def _open_reader(path: PathLike) -> BaseReader:
         return get_simple_reader(path, init_pyramid=False, auto_pyramid=False, quiet=CONFIG.quiet)
 
 
+@contextmanager
+def _temporary_path(path: Path) -> Iterator[Path]:
+    """Yield a unique hidden path next to ``path`` to write to before replacing it, and remove it if left behind.
+
+    A file rather than ``TemporaryDirectory``: on Windows (Python >= 3.11.10) temporary directories get an owner-only
+    ACL, which on network shares can leave a directory that cannot be written to or deleted.
+    """
+    temporary = path.with_name(f".{uuid.uuid4().hex[:8]}.{path.name}")
+    try:
+        yield temporary
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _write_json(path: Path, data: dict) -> None:
-    with TemporaryDirectory(dir=path.parent) as tmp:
-        temporary = Path(tmp) / path.name
+    with _temporary_path(path) as temporary:
         temporary.write_text(json.dumps(data, indent=2, default=str) + "\n", encoding="utf-8")
         temporary.replace(path)
 
@@ -688,8 +700,7 @@ def _check_destinations(destinations: Sequence[Path], inputs: tuple[Path, Path],
 
 
 def _write_landmarks(path: Path, transform: FiducialTransform, landmarks: Sequence[_Landmarks]) -> None:
-    with TemporaryDirectory(dir=path.parent) as tmp:
-        temporary = Path(tmp) / path.name
+    with _temporary_path(path) as temporary:
         with temporary.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(
