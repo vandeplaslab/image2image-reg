@@ -449,6 +449,13 @@ def test_registration_cache_extra(max_registration_pixels, registration_pixel_si
     assert registration_cache_extra(max_registration_pixels, registration_pixel_size) == expected
 
 
+@pytest.mark.parametrize("extra", [None, "regpx=100", "regum=1", "regum=1e-05", "regpx=100-regum=0.5"])
+def test_parse_registration_cache_extra(extra) -> None:
+    from image2image_reg.wrapper import parse_registration_cache_extra, registration_cache_extra
+
+    assert registration_cache_extra(*parse_registration_cache_extra(extra)) == extra
+
+
 @pytest.mark.parametrize("pixel_size", [1.0, 0.2201])
 def test_cache_keeps_exact_spacing(tmp_path, pixel_size: float) -> None:
     """The cached image and mask keep their exact spacing, which TIFF alone rounds (e.g. 1.0 -> 1.000000015)."""

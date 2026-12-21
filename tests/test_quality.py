@@ -336,3 +336,43 @@ def test_measure_quality_of_project_that_was_not_registered(tmp_path):
     obj = ElastixReg(name="quality", output_dir=tmp_path, cache=False)
     with pytest.raises(ValueError, match="not been registered"):
         obj.measure_quality()
+
+
+def _register_pre_aligned(tmp_path, cache: bool = False, **kwargs) -> ElastixReg:
+    """Register the ellipses from their manual pre-alignment, which passes."""
+    from image2image_reg.utils._test import get_test_file
+
+    source_preprocessing = Preprocessing.basic()
+    source_preprocessing.affine = np.asarray([[1, 0, 550], [0, 1, 500], [0, 0, 1]])
+    obj = ElastixReg(name="quality", output_dir=tmp_path, cache=cache)
+    obj.add_modality("source", get_test_file("ellipse_moving.tiff"), preprocessing=source_preprocessing)
+    obj.add_modality("target", get_test_file("ellipse_target.tiff"), preprocessing=Preprocessing.basic())
+    obj.add_registration_path("source", "target", transform=["rigid"])
+    obj.register(**kwargs)
+    return obj
+
+
+def test_measure_quality_skips_registration_whose_preprocessing_changed(tmp_path):
+    obj = _register_pre_aligned(tmp_path)
+    expected = obj.registration_nodes[0]["quality"]
+    assert expected["status"] == "pass"
+
+    # the source is rotated in the project, but not registered again: its transforms no longer fit it
+    project = ElastixReg.from_path(obj.project_dir)
+    project.modalities["source"].preprocessing.rotate_counter_clockwise = 90
+    project.save()
+    with pytest.raises(ValueError, match="pre-processing changed"):
+        ElastixReg.from_path(obj.project_dir).measure_quality()
+    assert ElastixReg.read_quality(obj.project_dir) == [("source", "target", expected)]
+
+
+def test_measure_quality_uses_the_registration_settings(tmp_path):
+    # the images are capped during the registration, and cached with that cap
+    obj = _register_pre_aligned(tmp_path, cache=True, max_registration_pixels=1_000_000)
+    expected = obj.registration_nodes[0]["quality"]
+    cached = sorted(path.name for path in obj.cache_dir.iterdir())
+
+    # measured from the same cached images, without being told the cap
+    ((_, _, quality),) = ElastixReg.from_path(obj.project_dir).measure_quality()
+    assert sorted(path.name for path in obj.cache_dir.iterdir()) == cached
+    assert quality["tissue_iou"] == pytest.approx(expected["tissue_iou"], abs=1e-3)

@@ -734,7 +734,8 @@ def _preprocess(path: PathLike, n_parallel: int, overwrite: bool = False) -> Pat
     "-X",
     "--max_registration_pixels",
     callback=parse_max_registration_pixels,
-    help="Maximum pixels per registration input, as used for the registration. Accepts K/M/B suffixes, e.g. 100M.",
+    help="Maximum pixels per registration input, as used for the registration, for projects registered before it was"
+    " stored with the registration. Accepts K/M/B suffixes, e.g. 100M.",
     default=DEFAULT_MAX_REGISTRATION_PIXELS,
     show_default=True,
     type=click.STRING,

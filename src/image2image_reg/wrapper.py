@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import typing as ty
 from pathlib import Path
 
@@ -52,6 +53,13 @@ def registration_cache_extra(
     if registration_pixel_size is not None:
         parts.append(f"regum={registration_pixel_size:g}")
     return "-".join(parts) or None
+
+
+def parse_registration_cache_extra(extra: str | None) -> tuple[int | None, float | None]:
+    """Return the pixel cap and pixel size of a registration cache suffix, the inverse of `registration_cache_extra`."""
+    pixels = re.search(r"regpx=(\d+)", extra or "")
+    pixel_size = re.search(r"regum=([\d.e+-]+)$", extra or "")
+    return int(pixels.group(1)) if pixels else None, float(pixel_size.group(1)) if pixel_size else None
 
 
 def _reader_channel_count(reader: BaseReader) -> int | None:

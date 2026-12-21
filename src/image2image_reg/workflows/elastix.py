@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import re
 import time
 import typing as ty
@@ -14,6 +15,7 @@ from warnings import warn
 
 import numpy as np
 from image2image_io.config import CONFIG
+from koyo.json import default as json_default
 from koyo.json import read_json_data, write_json_data
 from koyo.timer import MeasureTimer
 from koyo.typing import PathLike
@@ -330,40 +332,76 @@ class ElastixReg(Workflow):
     ) -> list[tuple[str, str, RegistrationQuality | None]]:
         """Measure the quality of each registration again from its saved transforms, without registering again.
 
-        The images are pre-processed as for the registration (from the cache when it exists) and the quality is stored
-        in the registered configuration, which is otherwise left as it was registered.
+        The images are pre-processed as for the registration (from the cache when it exists), with the pixel cap and
+        pixel size it used, and the quality is stored in the registered configuration, which is otherwise left as it
+        was registered. A registration whose images were pre-processed differently since is not measured, as its
+        transforms no longer fit them: it keeps its stored quality.
 
         Parameters
         ----------
         max_registration_pixels : int, optional
-            Maximum pixels per registration input, as used for the registration.
+            Maximum pixels per registration input, for projects registered before the pixel cap of each image was
+            stored with the registration.
 
         Returns
         -------
         list of tuple
-            One (source, target, quality) per registered registration; the quality is None when it could not be
+            One (source, target, quality) per measured registration; the quality is None when it could not be
             measured.
+
+        Raises
+        ------
+        ValueError
+            When the project has not been registered, or when the pre-processing of some registrations changed since
+            they were registered (after storing the quality of the others).
         """
+        from image2image_reg.wrapper import parse_registration_cache_extra
+
         config_path = self.project_dir / self.REGISTERED_CONFIG_NAME
         if not config_path.exists():
             raise ValueError(f"Project '{self.name}' has not been registered.")
-        results = []
+        config = read_json_data(config_path)
+        registered_edges = {
+            (serialized["modalities"]["source"], serialized["modalities"]["target"]): serialized
+            for serialized in config.get("registration_graph_edges") or []
+        }
+        registered_modalities = config.get("modalities") or {}
+        cache_extras = config.get("registration_cache_extras") or {}
+
+        def _settings(name: str) -> tuple[int | None, float | None]:
+            # the pixel cap and pixel size the image was registered with
+            if name in cache_extras:
+                return parse_registration_cache_extra(cache_extras[name])
+            return max_registration_pixels, None
+
+        results, changed = [], []
         for edge in self.registration_nodes:
             if not edge["registered"] or not edge.get("transforms"):
                 continue
             source, target = edge["modalities"]["source"], edge["modalities"]["target"]
+            if self._preprocessing_changed(edge, registered_modalities, registered_edges.get((source, target))):
+                logger.warning(
+                    f"The pre-processing of {source} or {target} changed since they were registered, so the quality"
+                    " of their registration is not measured. Register them again to measure it."
+                )
+                changed.append(f"{source} to {target}")
+                continue
             # the source is pre-processed without a manual alignment that started the registration, as in `register`
             source_preprocessing = edge["source_preprocessing"]
             deferred = self._deferred_alignment(source, source_preprocessing)
+            source_pixels, source_pixel_size = _settings(source)
             source_wrapper = self._preprocess_image(
                 deepcopy(self.modalities[source]),
                 deferred or source_preprocessing,
-                max_registration_pixels=max_registration_pixels,
+                max_registration_pixels=source_pixels,
+                registration_pixel_size=source_pixel_size,
             )
+            target_pixels, target_pixel_size = _settings(target)
             target_wrapper = self._preprocess_image(
                 deepcopy(self.modalities[target]),
                 edge["target_preprocessing"],
-                max_registration_pixels=max_registration_pixels,
+                max_registration_pixels=target_pixels,
+                registration_pixel_size=target_pixel_size,
             )
             thumbnails = quality_thumbnail(source_wrapper.image), quality_thumbnail(target_wrapper.image)
             del source_wrapper, target_wrapper
@@ -374,14 +412,46 @@ class ElastixReg(Workflow):
             results.append((source, target, edge["quality"]))
 
         # only the quality is updated, so the rest of the configuration stays exactly as it was registered
-        measured = {(source, target): quality for source, target, quality in results}
-        config = read_json_data(config_path)
-        for serialized in config.get("registration_graph_edges") or []:
-            key = (serialized["modalities"]["source"], serialized["modalities"]["target"])
-            if key in measured:
-                serialized["quality"] = measured[key]
+        for source, target, quality in results:
+            if (source, target) in registered_edges:
+                registered_edges[source, target]["quality"] = quality
         write_json_data(config_path, config)
+        if changed:
+            raise ValueError(
+                f"Could not measure the quality of the registration of {', '.join(changed)}: the pre-processing"
+                " changed since it was registered. Register again to measure it."
+            )
         return results
+
+    def _preprocessing_changed(
+        self, edge: RegistrationNode, registered_modalities: dict[str, dict], registered_edge: dict | None
+    ) -> bool:
+        """Return whether the images of a registration are pre-processed differently than when it was registered.
+
+        Compares the pixel size and pre-processing of both modalities, and the pre-processing overrides of the
+        registration, with those stored in the registered configuration. Settings that were not stored are not
+        compared.
+        """
+
+        def _as_json(value: ty.Any) -> ty.Any:
+            # the same values as they would be stored in the configuration
+            return json.loads(json.dumps(value, default=json_default))
+
+        for name in (edge["modalities"]["source"], edge["modalities"]["target"]):
+            registered = registered_modalities.get(name)
+            if registered is None:
+                continue
+            current = _as_json(self.modalities[name].to_dict())
+            if any(current.get(key) != registered.get(key) for key in ("pixel_size", "preprocessing")):
+                return True
+        if registered_edge is None:
+            return False
+        for key in ("source_preprocessing", "target_preprocessing"):
+            if key in registered_edge:
+                current = _as_json(edge[key].to_dict()) if edge[key] else None
+                if current != registered_edge[key]:
+                    return True
+        return False
 
     @property
     def is_registered(self) -> bool:
