@@ -162,6 +162,160 @@ def format_quality(quality: RegistrationQuality) -> str:
     return text
 
 
+class QualityRow(ty.TypedDict):
+    """One measure of a registration, with its grade and what it means, as shown in a table."""
+
+    key: str
+    name: str
+    # value at the start of the registration; None for measures that are only taken after it
+    before: float | None
+    after: float | None
+    # after - before, when both were measured
+    change: float | None
+    # whether the measure got better during the registration; None when it has no value before it
+    improved: bool | None
+    # grade of this measure alone; None when it could not be measured and that does not count against the registration
+    status: QualityStatus | None
+    # what the value of this registration means
+    interpretation: str
+    # what the measure is and when it passes
+    description: str
+
+
+QUALITY_NAMES: dict[str, str] = {
+    "tissue_iou": "Tissue overlap",
+    "nmi": "Image similarity (NMI)",
+    "nmi_peak": "Similarity peak",
+    "scale": "Scale",
+    "anisotropy": "Anisotropy",
+    "folded_fraction": "Folded tissue",
+    "jacobian_std": "Deformation spread",
+}
+QUALITY_DESCRIPTIONS: dict[str, str] = {
+    "tissue_iou": "Intersection over union of the tissue of the target and of the registered source (1 is a perfect"
+    f" overlap). Pass at {TISSUE_IOU_PASS} or above, fail below {TISSUE_IOU_FAIL}; a drop of more than"
+    f" {TISSUE_IOU_DROP} from the start is reported.",
+    "nmi": "Normalized mutual information of the images in the tissue of the target (1 for unrelated, 2 for identical"
+    " images). Its value differs between pairs of images, so only its change matters: a drop of more than"
+    f" {NMI_DROP} from the start is reported.",
+    "nmi_peak": f"Relative drop of the NMI when the overlay is shifted by {NMI_PEAK_PIXELS} thumbnail pixels: about 0"
+    f" when the images are not aligned. Reported below {NMI_PEAK_WARN}, and a failure when the tissue overlap is also"
+    f" below {TISSUE_IOU_PASS}.",
+    "scale": "Average scaling of the transform, about 1 when both images are in physical units. Reported when it"
+    f" differs from 1 by more than {SCALE_WARN}, a failure above {SCALE_FAIL}.",
+    "anisotropy": "Ratio of the largest to the smallest stretch of the transform (1 without shear or uneven scaling)."
+    f" Reported above {ANISOTROPY_WARN}.",
+    "folded_fraction": "Fraction of the tissue where a non-linear transform folds the image onto itself. A failure"
+    f" above {FOLDED_FAIL:.1%}.",
+    "jacobian_std": "Standard deviation of the Jacobian determinant: how unevenly a non-linear transform stretches the"
+    f" tissue. Reported above {JACOBIAN_STD_WARN}.",
+}
+
+
+def describe_quality(quality: RegistrationQuality) -> list[QualityRow]:
+    """Return each measure of a registration with its value before and after it, its grade and what it means.
+
+    The grades follow the same thresholds as the status of the registration: its status is the worst of them.
+    """
+    iou, iou_start = quality.get("tissue_iou"), quality.get("tissue_iou_start")
+    nmi, nmi_start = quality.get("nmi"), quality.get("nmi_start")
+    peak = quality.get("nmi_peak")
+    scale, anisotropy = quality["scale"], quality["anisotropy"]
+    folded, jacobian_std = quality["folded_fraction"], quality["jacobian_std"]
+
+    status: QualityStatus | None
+    rows: list[QualityRow] = []
+
+    def _add(
+        key: str, after: float | None, grade: QualityStatus | None, text: str, before: float | None = None
+    ) -> None:
+        both = before is not None and after is not None
+        rows.append(
+            {
+                "key": key,
+                "name": QUALITY_NAMES[key],
+                "before": before,
+                "after": after,
+                "change": after - before if both else None,  # type: ignore[operator]
+                "improved": after > before if both else None,  # type: ignore[operator]
+                "status": grade,
+                "interpretation": text,
+                "description": QUALITY_DESCRIPTIONS[key],
+            }
+        )
+
+    # tissue overlap
+    if iou is None:
+        status, text = "warn", "Could not be measured: no tissue was found in one of the images."
+    elif iou < TISSUE_IOU_FAIL:
+        status, text = "fail", "The tissue barely overlaps: the position, rotation or mirroring is likely wrong."
+    elif iou < TISSUE_IOU_PASS:
+        status, text = "warn", "The tissue overlaps only partly: check the overlay."
+    else:
+        status, text = "pass", "The tissue overlaps well."
+    if iou is not None and iou_start is not None and iou < iou_start - TISSUE_IOU_DROP:
+        status = "fail" if status == "fail" else "warn"
+        text += " It overlapped better before the registration."
+    _add("tissue_iou", iou, status, text, iou_start)
+
+    # image similarity
+    if nmi is None:
+        status, text = None, "Could not be measured: too little tissue in common."
+    elif nmi_start is None:
+        status, text = None, "Nothing to compare with: too little tissue in common at the start."
+    elif nmi < nmi_start - NMI_DROP:
+        status, text = "warn", "The images are less similar than before the registration."
+    elif nmi > nmi_start + NMI_DROP:
+        status, text = "pass", "The images are more similar than before the registration."
+    else:
+        status, text = "pass", "The similarity barely changed (fine when the images were already aligned)."
+    _add("nmi", nmi, status, text, nmi_start)
+
+    # similarity peak
+    if peak is None:
+        status, text = None, "Could not be measured."
+    elif peak < NMI_PEAK_WARN:
+        low_overlap = iou is not None and iou < TISSUE_IOU_PASS
+        status = "fail" if low_overlap else "warn"
+        text = "The similarity does not peak at the registered position: the images may be off by a few pixels."
+        if low_overlap:
+            text += " Together with the low tissue overlap the registration likely failed."
+    else:
+        status, text = "pass", "The similarity peaks at the registered position: the images are aligned."
+    _add("nmi_peak", peak, status, text)
+
+    # scale
+    if abs(scale - 1) > SCALE_FAIL:
+        status, text = "fail", "The transform scales the image far too much: check the pixel sizes of the images."
+    elif abs(scale - 1) > SCALE_WARN:
+        status, text = "warn", "The transform scales the image noticeably: check the pixel sizes of the images."
+    else:
+        status, text = "pass", "The size of the image is kept."
+    _add("scale", scale, status, text)
+
+    # anisotropy
+    if anisotropy > ANISOTROPY_WARN:
+        status, text = "warn", "The transform stretches the image more along one direction (shear)."
+    else:
+        status, text = "pass", "The transform stretches the image evenly."
+    _add("anisotropy", anisotropy, status, text)
+
+    # folding
+    if folded > FOLDED_FAIL:
+        status, text = "fail", "The transform folds the tissue onto itself, which is not physically possible."
+    else:
+        status, text = "pass", "The transform does not fold the tissue."
+    _add("folded_fraction", folded, status, text)
+
+    # deformation spread
+    if jacobian_std > JACOBIAN_STD_WARN:
+        status, text = "warn", "The tissue is deformed unevenly: check the non-linear registration."
+    else:
+        status, text = "pass", "The tissue is deformed evenly."
+    _add("jacobian_std", jacobian_std, status, text)
+    return rows
+
+
 def _grade(measures: dict[str, ty.Any]) -> tuple[QualityStatus, list[str]]:
     """Return the status of a registration and the reasons it is not a pass."""
     failures, warnings = [], []

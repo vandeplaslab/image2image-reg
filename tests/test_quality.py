@@ -5,9 +5,14 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import SimpleITK as sitk
-from koyo.json import read_json_data
+from koyo.json import read_json_data, write_json_data
 
-from image2image_reg.elastix.quality import format_quality, quality_thumbnail, registration_quality
+from image2image_reg.elastix.quality import (
+    describe_quality,
+    format_quality,
+    quality_thumbnail,
+    registration_quality,
+)
 from image2image_reg.models import Preprocessing
 from image2image_reg.workflows import ElastixReg
 
@@ -222,3 +227,112 @@ def test_quality_is_stored_with_the_registration(tmp_path, pre_aligned, status):
 
 def test_read_quality_of_project_that_was_not_registered(tmp_path):
     assert ElastixReg.read_quality(tmp_path) == []
+
+
+_STATUS_ORDER = {None: 0, "pass": 0, "warn": 1, "fail": 2}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["identical", "missed", "slightly_off", "scaled", "folded", "empty"],
+)
+def test_describe_quality_agrees_with_status(target, case):
+    shift = sitk.TranslationTransform(2, (60.0, -40.0))
+    identity = sitk.Transform(2, sitk.sitkIdentity)
+    if case == "identical":
+        quality = registration_quality(target, target, None, identity)
+    elif case == "missed":
+        quality = registration_quality(_moved(target, shift), target, shift, identity)
+    elif case == "slightly_off":
+        quality = registration_quality(_moved(target, shift), target, None, sitk.TranslationTransform(2, (80.0, -40.0)))
+    elif case == "scaled":
+        scaled = _affine((1.4, 0, 0, 1.4))
+        quality = registration_quality(_moved(target, scaled), target, None, scaled)
+    elif case == "folded":
+        size = target.GetSize()
+        displacement = np.zeros((size[1], size[0], 2))
+        displacement[..., 0] = 30 * np.sin(2 * np.pi * np.arange(size[0]) * SPACING / 60)[None, :]
+        field = sitk.GetImageFromArray(displacement, isVector=True)
+        field.CopyInformation(target)
+        quality = registration_quality(
+            target, target, None, sitk.DisplacementFieldTransform(sitk.Cast(field, sitk.sitkVectorFloat64))
+        )
+    else:
+        quality = registration_quality(_image(np.zeros((256, 256), dtype=np.float32)), target, None, identity)
+
+    rows = describe_quality(quality)
+    assert [row["key"] for row in rows] == [
+        "tissue_iou",
+        "nmi",
+        "nmi_peak",
+        "scale",
+        "anisotropy",
+        "folded_fraction",
+        "jacobian_std",
+    ]
+    worst = max(rows, key=lambda row: _STATUS_ORDER[row["status"]])["status"]
+    assert (worst or "pass") == quality["status"], (rows, quality["reasons"])
+    assert all(row["interpretation"] and row["description"] for row in rows)
+
+
+def test_describe_quality_before_and_after(target):
+    shift = sitk.TranslationTransform(2, (60.0, -40.0))
+    quality = registration_quality(_moved(target, shift), target, None, shift)
+    rows = {row["key"]: row for row in describe_quality(quality)}
+    iou = rows["tissue_iou"]
+    assert iou["improved"] is True
+    assert iou["change"] == pytest.approx(iou["after"] - iou["before"])
+    assert rows["nmi"]["improved"] is True
+    # measures only taken after the registration have nothing to compare with
+    for key in ("nmi_peak", "scale", "anisotropy", "folded_fraction", "jacobian_std"):
+        assert rows[key]["before"] is None
+        assert rows[key]["change"] is None
+        assert rows[key]["improved"] is None
+
+
+@pytest.mark.parametrize("pre_aligned", [True, False])
+def test_measure_quality_of_registered_project(tmp_path, pre_aligned):
+    from image2image_reg.cli.elastix import quality_runner
+    from image2image_reg.utils._test import get_test_file
+
+    source_preprocessing = Preprocessing.basic()
+    if pre_aligned:
+        source_preprocessing.affine = np.asarray([[1, 0, 550], [0, 1, 500], [0, 0, 1]])
+    obj = ElastixReg(name="quality", output_dir=tmp_path, cache=False)
+    obj.add_modality("source", get_test_file("ellipse_moving.tiff"), preprocessing=source_preprocessing)
+    obj.add_modality("target", get_test_file("ellipse_target.tiff"), preprocessing=Preprocessing.basic())
+    obj.add_registration_path("source", "target", transform=["rigid"])
+    obj.register()
+    expected = obj.registration_nodes[0]["quality"]
+
+    # a project registered before the quality was measured
+    config_path = obj.project_dir / obj.REGISTERED_CONFIG_NAME
+    config = read_json_data(config_path)
+    config["registration_graph_edges"][0]["quality"] = None
+    write_json_data(config_path, config)
+    assert ElastixReg.read_quality(obj.project_dir) == [("source", "target", None)]
+
+    results = ElastixReg.from_path(obj.project_dir).measure_quality()
+    ((source, target, quality),) = results
+    assert (source, target) == ("source", "target")
+    # measured from the saved transforms, including the manual pre-alignment the registration started from
+    assert quality["status"] == expected["status"]
+    for key in ("tissue_iou", "tissue_iou_start", "nmi", "nmi_start", "scale", "folded_fraction"):
+        assert quality[key] == pytest.approx(expected[key], abs=1e-3), key
+    stored = read_json_data(config_path)
+    assert stored["registration_graph_edges"][0]["quality"] == quality
+    # only the quality changed
+    stored["registration_graph_edges"][0]["quality"] = None
+    assert stored == config
+
+    # the command line does the same
+    config["registration_graph_edges"][0]["quality"] = None
+    write_json_data(config_path, config)
+    quality_runner([str(obj.project_dir)])
+    assert ElastixReg.read_quality(obj.project_dir)[0][2]["status"] == expected["status"]
+
+
+def test_measure_quality_of_project_that_was_not_registered(tmp_path):
+    obj = ElastixReg(name="quality", output_dir=tmp_path, cache=False)
+    with pytest.raises(ValueError, match="not been registered"):
+        obj.measure_quality()

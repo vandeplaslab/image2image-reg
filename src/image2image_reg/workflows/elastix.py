@@ -321,6 +321,64 @@ class ElastixReg(Workflow):
             if edge.get("registered")
         ]
 
+    def measure_quality(
+        self, max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS
+    ) -> list[tuple[str, str, RegistrationQuality | None]]:
+        """Measure the quality of each registration again from its saved transforms, without registering again.
+
+        The images are pre-processed as for the registration (from the cache when it exists) and the quality is stored
+        in the registered configuration, which is otherwise left as it was registered.
+
+        Parameters
+        ----------
+        max_registration_pixels : int, optional
+            Maximum pixels per registration input, as used for the registration.
+
+        Returns
+        -------
+        list of tuple
+            One (source, target, quality) per registered registration; the quality is None when it could not be
+            measured.
+        """
+        config_path = self.project_dir / self.REGISTERED_CONFIG_NAME
+        if not config_path.exists():
+            raise ValueError(f"Project '{self.name}' has not been registered.")
+        results = []
+        for edge in self.registration_nodes:
+            if not edge["registered"] or not edge.get("transforms"):
+                continue
+            source, target = edge["modalities"]["source"], edge["modalities"]["target"]
+            # the source is pre-processed without a manual alignment that started the registration, as in `register`
+            source_preprocessing = edge["source_preprocessing"]
+            deferred = self._deferred_alignment(source, source_preprocessing)
+            source_wrapper = self._preprocess_image(
+                deepcopy(self.modalities[source]),
+                deferred or source_preprocessing,
+                max_registration_pixels=max_registration_pixels,
+            )
+            target_wrapper = self._preprocess_image(
+                deepcopy(self.modalities[target]),
+                edge["target_preprocessing"],
+                max_registration_pixels=max_registration_pixels,
+            )
+            thumbnails = quality_thumbnail(source_wrapper.image), quality_thumbnail(target_wrapper.image)
+            del source_wrapper, target_wrapper
+            edge["quality"] = _measure_quality(*thumbnails, edge["transforms"]["registration"], len(edge["params"]))
+            if edge["quality"] is not None:
+                log = logger.info if edge["quality"]["status"] == "pass" else logger.warning
+                log(f"Quality of the registration of {source} to {target}: {format_quality(edge['quality'])}")
+            results.append((source, target, edge["quality"]))
+
+        # only the quality is updated, so the rest of the configuration stays exactly as it was registered
+        measured = {(source, target): quality for source, target, quality in results}
+        config = read_json_data(config_path)
+        for serialized in config.get("registration_graph_edges") or []:
+            key = (serialized["modalities"]["source"], serialized["modalities"]["target"])
+            if key in measured:
+                serialized["quality"] = measured[key]
+        write_json_data(config_path, config)
+        return results
+
     @property
     def is_registered(self) -> bool:
         """Check if the project has registration paths and all of them have been registered."""

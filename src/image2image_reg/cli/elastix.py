@@ -726,6 +726,48 @@ def _preprocess(path: PathLike, n_parallel: int, overwrite: bool = False) -> Pat
     return path
 
 
+@click.option(
+    "-X",
+    "--max_registration_pixels",
+    callback=parse_max_registration_pixels,
+    help="Maximum pixels per registration input, as used for the registration. Accepts K/M/B suffixes, e.g. 100M.",
+    default=DEFAULT_MAX_REGISTRATION_PIXELS,
+    show_default=True,
+    type=click.STRING,
+)
+@project_path_multi_
+@elastix.command("quality", help_group="Execute")
+def quality_cmd(project_dir: ty.Sequence[str], max_registration_pixels: int) -> None:
+    """Measure the quality of registered projects again from their saved transforms."""
+    quality_runner(project_dir, max_registration_pixels)
+
+
+def quality_runner(
+    paths: ty.Sequence[str], max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS
+) -> None:
+    """Measure the quality of each registration of the projects and store it in their registered configuration."""
+    from image2image_reg.workflows.elastix import ElastixReg
+
+    print_parameters(
+        Parameter("Project directory", "-p/--project_dir", paths),
+        Parameter("Max registration pixels", "-X/--max_registration_pixels", max_registration_pixels),
+    )
+    failed = []
+    with MeasureTimer() as timer:
+        for path in paths:
+            try:
+                obj = ElastixReg.from_path(path)
+                obj.set_logger()
+                obj.measure_quality(max_registration_pixels=max_registration_pixels)
+            except Exception as exc:  # noqa: BLE001 - report every project that failed
+                logger.exception(f"Could not measure the quality of '{path}': {exc}")
+                failed.append(path)
+    logger.info(f"Finished measuring the quality of all projects in {timer()}.")
+    if failed:
+        return exit_with_error()
+    return None
+
+
 @overwrite_
 @viewer_
 @parallel_mode_
