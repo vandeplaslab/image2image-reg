@@ -30,7 +30,7 @@ def merge(
     """
     from image2image_io.models.merge import MergeImages
     from image2image_io.readers import get_simple_reader
-    from image2image_io.writers.merge_tiff_writer import MergeOmeTiffWriter
+    from image2image_io.writers.merge_tiff_tile_writer import MergeOmeTiffTileWriter
 
     if fmt not in SUPPORTED_MERGE_FORMATS:
         raise ValueError(f"Unsupported format '{fmt}'. Supported formats: {SUPPORTED_MERGE_FORMATS}.")
@@ -63,9 +63,9 @@ def merge(
     if crop_bbox:
         crop_bbox.to_file(name, output_dir, image_shape)  # type: ignore[attr-defined]
     merge_obj = MergeImages(paths, pixel_sizes, channel_names=channel_names)
-    writer = MergeOmeTiffWriter(merge_obj, crop_mask=crop_mask)
+    writer = MergeOmeTiffTileWriter(merge_obj, crop_mask=crop_mask)
     with MeasureTimer() as timer:
-        output_file = writer.merge_write_image_by_plane(
+        output_file = writer.write(
             output_path.name,
             reader_names,
             output_dir=output_dir,

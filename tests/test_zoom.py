@@ -164,24 +164,30 @@ def test_preview_with_zoom_roi_matches_full_resolution_transform(registered_proj
         captured.append(images)
         return render_zoom_panel(images, names)
 
+    # the full-resolution transformed image; the region straddles an edge of its content, wherever the registration
+    # (which is sensitive to tiny changes for these images) placed it, so the comparison is not of empty crops
+    _, transform_seq, _ = obj._prepare_transform("source")
+    full = np.squeeze(transform_images_for_pyramid(obj.get_wrapper(name="source"), transform_seq, 0))
+    spacing = transform_seq.output_spacing[0]
+    rows, cols = np.nonzero(full)
+    row = int(np.median(rows))
+    roi = (max(0, int(cols[rows == row].min() * spacing) - 100), max(0, int(row * spacing) - 75), 200, 150)
+
     with patch.object(zoom, "render_zoom_panel", _capture):
-        obj.preview(zoom=True, zoom_rois=[(1000, 1150, 200, 150)], overwrite=True)
-    path = obj.zoom_dir / "zoom_source_to_target_x1000_y1150_w200_h150.png"
+        obj.preview(zoom=True, zoom_rois=[roi], overwrite=True)
+    path = obj.zoom_dir / f"zoom_source_to_target_x{roi[0]}_y{roi[1]}_w200_h150.png"
     assert path.exists()
     target_crop, source_crop = captured[0]
     assert target_crop.shape == (150, 200, 3)
     assert source_crop.shape == (150, 200)
 
     # the crop must match the same region of the full-resolution transformed image
-    _, transform_seq, _ = obj._prepare_transform("source")
-    full = np.squeeze(transform_images_for_pyramid(obj.get_wrapper(name="source"), transform_seq, 0))
-    spacing = transform_seq.output_spacing[0]
-    y, x = round(1150 / spacing), round(1000 / spacing)
+    y, x = round(roi[1] / spacing), round(roi[0] / spacing)
     expected = full[y : y + round(150 / spacing), x : x + round(200 / spacing)].astype(np.float64)
     assert expected.shape == source_crop.shape
     assert np.corrcoef(expected.ravel(), source_crop.astype(np.float64).ravel())[0, 1] > 0.95
 
     # existing images are skipped unless overwrite is set
     mtime = Path(path).stat().st_mtime_ns
-    obj.preview(zoom=True, zoom_rois=[(1000, 1150, 200, 150)])
+    obj.preview(zoom=True, zoom_rois=[roi])
     assert Path(path).stat().st_mtime_ns == mtime

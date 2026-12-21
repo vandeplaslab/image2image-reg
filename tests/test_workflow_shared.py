@@ -73,6 +73,7 @@ def test_save_and_from_path_round_trip(tmp_path, images, points):
         "registration_image_spacing",
         "registration_image_sizes",
         "registration_pixel_cap_factors",
+        "registration_cache_extras",
         "attachment_shapes",
         "attachment_points",
         "attachment_images",

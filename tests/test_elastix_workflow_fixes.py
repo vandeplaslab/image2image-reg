@@ -45,10 +45,9 @@ def _mark_registered(obj: ElastixReg) -> None:
 
 
 def _patch_merge_writer():
-    writer = MagicMock()
-    writer.return_value.write.return_value = Path("merged.ome.tiff")
+    writer = MagicMock(return_value=Path("merged.ome.tiff"))
     return (
-        patch("image2image_io.writers.merge_tiff_writer.MergeOmeTiffWriter", writer),
+        patch("image2image_reg.workflows.elastix._write_tiled_merge", writer),
         patch("image2image_io.models.merge.MergeImages", MagicMock()),
         writer,
     )
@@ -76,7 +75,7 @@ def test_merge_channel_ids_and_as_uint8_aligned_with_images(tmp_path, images):
     patch_writer, patch_merge, writer = _patch_merge_writer()
     with patch_writer, patch_merge:
         obj._transform_write_merge_images()
-    kwargs = writer.return_value.write.call_args.kwargs
+    kwargs = writer.call_args.kwargs
     assert kwargs["channel_ids"] == [None, None, None]
     assert kwargs["as_uint8"] is None
 
@@ -84,7 +83,7 @@ def test_merge_channel_ids_and_as_uint8_aligned_with_images(tmp_path, images):
     patch_writer, patch_merge, writer = _patch_merge_writer()
     with patch_writer, patch_merge:
         obj._transform_write_merge_images()
-    kwargs = writer.return_value.write.call_args.kwargs
+    kwargs = writer.call_args.kwargs
     assert kwargs["channel_ids"] == [None, [0], None]
     assert kwargs["as_uint8"] is True
 

@@ -266,6 +266,70 @@ class TestImageWrapper:
         assert image.shape == (5, 4, 5)
         assert pixel_size == 4.0
 
+    @staticmethod
+    def _pyramid_reader(resolution: float = 0.5) -> MagicMock:
+        reader = MagicMock()
+        reader.pyramid = [
+            np.ones((40, 40), dtype=np.uint8),
+            np.ones((20, 20), dtype=np.uint8),
+            np.ones((10, 10), dtype=np.uint8),
+        ]
+        reader.channel_names = []
+        reader.resolution = resolution
+        reader.is_rgb = False
+        reader.image_shape = (40, 40)
+        reader.scale_for_pyramid.side_effect = lambda idx: (resolution * 2**idx, resolution * 2**idx)
+        return reader
+
+    @pytest.mark.parametrize(
+        ("registration_pixel_size", "expected_shape", "expected_pixel_size"),
+        [
+            (None, (40, 40), 0.5),  # native
+            (0.25, (40, 40), 0.5),  # finer than native keeps native
+            (0.5, (40, 40), 0.5),
+            (1.0, (20, 20), 1.0),
+            (1.5, (20, 20), 1.0),  # never coarser than requested
+            (10.0, (10, 10), 2.0),  # coarsest available level
+        ],
+    )
+    def test_get_capped_image_registration_pixel_size(
+        self, mock_modality, registration_pixel_size, expected_shape, expected_pixel_size
+    ):
+        mock_modality.preprocessing = None
+        wrapper = ImageWrapper(modality=mock_modality)
+        wrapper._reader = self._pyramid_reader()
+
+        image, pixel_size = wrapper._get_capped_image(None, registration_pixel_size=registration_pixel_size)
+
+        assert image.shape == expected_shape
+        assert pixel_size == expected_pixel_size
+        assert wrapper.registration_pixel_cap_factor == expected_pixel_size / 0.5
+
+    def test_get_capped_image_pixel_cap_applies_on_top_of_pixel_size(self, mock_modality):
+        mock_modality.preprocessing = None
+        wrapper = ImageWrapper(modality=mock_modality)
+        wrapper._reader = self._pyramid_reader()
+
+        # 1 um selects the 20x20 level, the cap then moves on to the 10x10 level
+        image, pixel_size = wrapper._get_capped_image(150, registration_pixel_size=1.0)
+        assert image.shape == (10, 10)
+        assert pixel_size == 2.0
+        # a cap that the selected level already meets does not move to a finer level
+        image, pixel_size = wrapper._get_capped_image(10_000, registration_pixel_size=1.0)
+        assert image.shape == (20, 20)
+        assert pixel_size == 1.0
+
+    def test_preprocess_registration_pixel_size(self, mock_modality):
+        mock_modality.preprocessing = None
+        wrapper = ImageWrapper(modality=mock_modality)
+        wrapper._reader = self._pyramid_reader()
+
+        wrapper.preprocess(max_registration_pixels=0, registration_pixel_size=1.0)
+
+        assert wrapper.image.GetSize() == (20, 20)
+        assert wrapper.image.GetSpacing() == (1.0, 1.0)
+        assert wrapper.registration_pixel_cap_factor == 2.0
+
     def test_preprocess_handles_channel_last_image(self, mock_modality):
         mock_modality.preprocessing = None
         wrapper = ImageWrapper(modality=mock_modality)
@@ -367,3 +431,41 @@ def test_crop_in_micrometers_matches_downsampled_image(
     expected = expected_full[np.ix_(rows, cols)]
     tissue = image > image.max() / 2
     assert (tissue & expected).sum() / (tissue | expected).sum() > 0.95
+
+
+@pytest.mark.parametrize(
+    ("max_registration_pixels", "registration_pixel_size", "expected"),
+    [
+        (None, None, None),
+        (0, 0, None),
+        (100, None, "regpx=100"),
+        (None, 1.0, "regum=1"),
+        (100, 0.5, "regpx=100-regum=0.5"),
+    ],
+)
+def test_registration_cache_extra(max_registration_pixels, registration_pixel_size, expected) -> None:
+    from image2image_reg.wrapper import registration_cache_extra
+
+    assert registration_cache_extra(max_registration_pixels, registration_pixel_size) == expected
+
+
+@pytest.mark.parametrize("pixel_size", [1.0, 0.2201])
+def test_cache_keeps_exact_spacing(tmp_path, pixel_size: float) -> None:
+    """The cached image and mask keep their exact spacing, which TIFF alone rounds (e.g. 1.0 -> 1.000000015)."""
+    import tifffile
+
+    path = tmp_path / "tissue.tiff"
+    array = np.zeros((400, 600), dtype=np.uint8)
+    array[80:240, 120:360] = 200
+    tifffile.imwrite(path, array)
+    preprocessing = Preprocessing.fluorescence(use_mask=True, mask_bbox=(120, 80, 240, 160))
+    modality = Modality(name="tissue", path=path, pixel_size=pixel_size, preprocessing=preprocessing)
+    wrapper = ImageWrapper(modality, quiet=True)
+    wrapper.preprocess()
+    wrapper.save_cache(tmp_path)
+
+    cached = ImageWrapper(modality, quiet=True)
+    cached.load_cache(tmp_path)
+    assert cached.image.GetSpacing() == wrapper.image.GetSpacing()
+    assert cached.mask.GetSpacing() == wrapper.image.GetSpacing()
+    np.testing.assert_array_equal(sitk.GetArrayFromImage(cached.image), sitk.GetArrayFromImage(wrapper.image))

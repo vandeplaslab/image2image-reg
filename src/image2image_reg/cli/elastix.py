@@ -61,7 +61,11 @@ from image2image_reg.cli._common import (
     write_not_registered_,
     write_registered_,
 )
-from image2image_reg.constants import DEFAULT_MAX_REGISTRATION_PIXELS, DEFAULT_MINIMUM_PYRAMID_SIZE
+from image2image_reg.constants import (
+    DEFAULT_MAX_REGISTRATION_PIXELS,
+    DEFAULT_MINIMUM_PYRAMID_SIZE,
+    DEFAULT_REGISTRATION_PIXEL_SIZE,
+)
 from image2image_reg.elastix.registration_map import AVAILABLE_REGISTRATIONS
 from image2image_reg.enums import PreprocessingOptionsWithNone, WriterMode
 
@@ -840,6 +844,17 @@ def quality_runner(
     show_default=True,
 )
 @click.option(
+    "--registration_pixel_size",
+    help="Pixel size (in um) of the registration inputs. Each image is read from the coarsest pyramid level whose pixel"
+    " size does not exceed it, which bounds the memory used by elastix. Passing the flag without a value uses"
+    f" {DEFAULT_REGISTRATION_PIXEL_SIZE:g} um. By default, images are registered at native resolution.",
+    type=click.FloatRange(min=0, min_open=True),
+    is_flag=False,
+    flag_value=DEFAULT_REGISTRATION_PIXEL_SIZE,
+    default=None,
+    show_default=True,
+)
+@click.option(
     "-X",
     "--max_registration_pixels",
     callback=parse_max_registration_pixels,
@@ -853,6 +868,7 @@ def quality_runner(
 def register_cmd(
     project_dir: ty.Sequence[str],
     max_registration_pixels: int,
+    registration_pixel_size: float | None,
     histogram_match: bool,
     minimum_pyramid_size: int | None,
     initialize_with_mask: bool,
@@ -883,6 +899,7 @@ def register_cmd(
         project_dir,
         histogram_match=histogram_match,
         max_registration_pixels=max_registration_pixels,
+        registration_pixel_size=registration_pixel_size,
         minimum_pyramid_size=minimum_pyramid_size,
         initialize_with_mask=initialize_with_mask,
         auto_initialize=auto_initialize,
@@ -936,11 +953,13 @@ def register_runner(
     auto_mask: bool = False,
     linear_pixel_size: float | None = None,
     nonlinear_pixel_size: float | None = None,
+    registration_pixel_size: float | None = None,
 ) -> None:
     """Register images."""
     print_parameters(
         Parameter("Project directory", "-p/--project_dir", paths),
         Parameter("Max registration pixels", "--max_registration_pixels", max_registration_pixels),
+        Parameter("Registration pixel size", "--registration_pixel_size", registration_pixel_size),
         Parameter("Minimum pyramid size", "--minimum_pyramid_size", minimum_pyramid_size),
         Parameter("Initialize with mask", "--initialize_with_mask/--no_initialize_with_mask", initialize_with_mask),
         Parameter("Automatic start", "--auto_initialize/--no_auto_initialize", auto_initialize),
@@ -971,6 +990,7 @@ def register_runner(
         _register,
         histogram_match=histogram_match,
         max_registration_pixels=max_registration_pixels,
+        registration_pixel_size=registration_pixel_size,
         minimum_pyramid_size=minimum_pyramid_size,
         initialize_with_mask=initialize_with_mask,
         auto_initialize=auto_initialize,
@@ -1027,6 +1047,7 @@ def _register(
     auto_mask: bool = False,
     linear_pixel_size: float | None = None,
     nonlinear_pixel_size: float | None = None,
+    registration_pixel_size: float | None = None,
 ) -> PathLike:
     from image2image_reg.workflows.elastix import ElastixReg
 
@@ -1035,6 +1056,7 @@ def _register(
     obj.register(
         histogram_match=histogram_match,
         max_registration_pixels=max_registration_pixels,
+        registration_pixel_size=registration_pixel_size,
         minimum_pyramid_size=minimum_pyramid_size,
         initialize_with_mask=initialize_with_mask,
         auto_initialize=auto_initialize,

@@ -144,6 +144,40 @@ def test_register_with_registration_pixel_cap(tmp_path):
     assert config["registration_pixel_cap_factors"]["source"] > 1
 
 
+def test_preprocess_includes_targets(tmp_path):
+    obj = _make_ellipse_project(tmp_path)
+    obj.preprocess()
+    assert list(obj.cache_dir.glob("target_hash=*.tiff")), "The registration target was not pre-processed."
+
+
+def test_capped_target_with_spatial_preprocessing_finds_its_cached_transforms(tmp_path):
+    obj = _make_ellipse_project(tmp_path)
+    obj.modalities["target"].preprocessing.flip = "h"
+    # register and export from the project on disk, as the CLI does
+    obj.save()
+    obj = ElastixReg.from_path(obj.project_dir)
+    obj.register(max_registration_pixels=1_000_000)
+    assert obj.preprocessed_cache["registration_cache_extras"]["target"] == "regpx=1000000"
+
+    # a project loaded from disk knows the cache key too, so the exported target keeps its flip
+    loaded = ElastixReg.from_path(obj.project_dir)
+    assert loaded.preprocessed_cache["registration_cache_extras"]["target"] == "regpx=1000000"
+    _, transform_seq, _ = loaded._prepare_not_registered_transform("target")
+    assert transform_seq is not None
+    # without the key the transforms are looked up in the (uncapped) cache that does not exist
+    loaded.preprocessed_cache["registration_cache_extras"] = {}
+    _, transform_seq, _ = loaded._prepare_not_registered_transform("target")
+    assert transform_seq is None
+
+
+def test_preprocessing_hash_survives_saving_the_project(tmp_path):
+    obj = _make_ellipse_project(tmp_path)
+    obj.save()
+    loaded = ElastixReg.from_path(obj.project_dir)
+    for name, modality in obj.modalities.items():
+        assert ImageWrapper.preprocessing_hash(modality) == ImageWrapper.preprocessing_hash(loaded.modalities[name])
+
+
 def _make_transform_sequence(spacing: float = 4.0, size: int = 5) -> TransformSequence:
     transform = deepcopy(BASE_TRANSLATION_TRANSFORM)
     transform["TransformParameters"] = ["8", "-5"]
@@ -163,12 +197,18 @@ def test_prepare_registered_transform_removes_registration_pixel_cap(tmp_path):
     obj.preprocessed_cache["image_spacing"]["target"] = (4.0, 4.0)
     obj.preprocessed_cache["image_sizes"]["target"] = (5, 5)
     obj.preprocessed_cache["registration_pixel_cap_factors"]["target"] = 4.0
+    # the capped target is written on its native grid, which is not a multiple of the capped grid
+    reader = MagicMock()
+    reader.resolution = 1.0
+    reader.image_shape = (19, 21)
 
-    _, transform_seq, _ = obj._prepare_registered_transform("source")
+    with patch("image2image_reg.wrapper.ImageWrapper") as wrapper_cls:
+        wrapper_cls.return_value.reader = reader
+        _, transform_seq, _ = obj._prepare_registered_transform("source")
     transform = transform_seq.transforms[-1].elastix_transform
 
     assert transform["Spacing"] == ["1.0", "1.0"]
-    assert transform["Size"] == ["20", "20"]
+    assert transform["Size"] == ["21", "19"]
     assert transform["TransformParameters"] == ["8", "-5"]
     cached_transform = obj.transformations["source"]["full-transform-seq"].transforms[-1].elastix_transform
     assert cached_transform["Spacing"] == ["4.0", "4.0"]
@@ -195,19 +235,16 @@ def test_prepare_registered_transform_keeps_output_pixel_size_precedence(tmp_pat
     assert transform["TransformParameters"] == ["8", "-5"]
 
 
-def test_prepare_not_registered_transform_creates_uncapped_identity_grid(tmp_path):
+def test_prepare_not_registered_transform_passes_capped_image_through(tmp_path):
     obj = ElastixReg(name="test.wsireg", output_dir=tmp_path, cache=True, merge=True)
     obj.modalities = {"target": Modality(name="target", path="target.tiff")}
     obj.preprocessed_cache["image_spacing"]["target"] = (4.0, 4.0)
     obj.preprocessed_cache["image_sizes"]["target"] = (5, 5)
     obj.preprocessed_cache["registration_pixel_cap_factors"]["target"] = 4.0
 
+    # the registration-only cap does not change the exported image: it is written as it is, without resampling
     _, transform_seq, _ = obj._prepare_not_registered_transform("target")
-    assert transform_seq is not None
-    transform = transform_seq.transforms[-1].elastix_transform
-
-    assert transform["Spacing"] == ["1.0", "1.0"]
-    assert transform["Size"] == ["20", "20"]
+    assert transform_seq is None
 
 
 def test_prepare_native_resolution_transform_preserves_target_extent():

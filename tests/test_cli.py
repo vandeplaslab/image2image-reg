@@ -311,3 +311,43 @@ def test_cli_merge_with_crop(tmp_path):
     exit_status = os.system(f"i2reg merge -n test -o '{tmp!s}' -p '{source!s}' -p '{target!s}' -b 512,512,512,512")
     assert exit_status == 0, "Merge command failed."
     assert list(tmp.glob("*.ome.tiff")), "No merged images found."
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ([], None),
+        (["--registration_pixel_size"], 1.0),
+        (["--registration_pixel_size", "2.5"], 2.5),
+        (["--registration_pixel_size", "--no_write"], 1.0),
+    ],
+)
+def test_cli_register_registration_pixel_size(tmp_path, args, expected):
+    project = tmp_path / "project.wsireg"
+    project.mkdir()
+    with patch("image2image_reg.cli.elastix.register_runner") as runner:
+        result = CliRunner().invoke(register_cmd, ["-p", str(project), *args])
+
+    assert result.exit_code == 0, result.output
+    assert runner.call_args.kwargs["registration_pixel_size"] == expected
+
+
+def test_cli_register_propagates_registration_pixel_size():
+    obj = MagicMock()
+    with patch("image2image_reg.workflows.elastix.ElastixReg.from_path", return_value=obj):
+        _register(
+            "project.wsireg",
+            histogram_match=False,
+            max_registration_pixels=None,
+            write_images=False,
+            fmt="ome-tiff",
+            write_registered=True,
+            write_not_registered=False,
+            write_attached=False,
+            write_merged=False,
+            remove_merged=False,
+            original_size=True,
+            as_uint8=False,
+            registration_pixel_size=1.0,
+        )
+    assert obj.register.call_args.kwargs["registration_pixel_size"] == 1.0
