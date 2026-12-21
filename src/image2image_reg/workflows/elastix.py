@@ -1741,6 +1741,18 @@ class ElastixReg(Workflow):
             return True
         return output_mtime >= registration_mtime
 
+    def _is_source_file(self, path: Path) -> bool:
+        """Check whether an output would replace one of the files used by the project; such files are never written."""
+        if not path.exists():
+            return False
+        sources = [modality.path for modality in self.modalities.values()]
+        for attached in (*self.attachment_shapes.values(), *self.attachment_points.values()):
+            sources.extend(attached["files"])
+        if path.resolve() not in {Path(source).resolve() for source in sources}:
+            return False
+        logger.warning(f"Not writing '{path}' as it would overwrite a source file.")
+        return True
+
     def preview(
         self,
         pyramid: int = -1,
@@ -2270,9 +2282,10 @@ class ElastixReg(Workflow):
                 rename=rename,
             )
 
-            if not overwrite and self._registration_output_is_current(_get_with_suffix(output_path, fmt)):
+            final_path = _get_with_suffix(output_path, fmt)
+            if not overwrite and self._registration_output_is_current(final_path):
                 logger.trace(f"Skipping {name} as it is up to date. ({output_path})")
-            else:
+            elif not self._is_source_file(final_path):
                 logger.trace(f"Exporting {name} to {output_path}... (registered)")
                 to_write.append(
                     (
@@ -2296,6 +2309,8 @@ class ElastixReg(Workflow):
                 native_output_path = _get_native_resolution_path(output_path)
                 if not overwrite and self._registration_output_is_current(_get_with_suffix(native_output_path, fmt)):
                     logger.trace(f"Skipping native-resolution export for {name} as it is up to date.")
+                    continue
+                if self._is_source_file(_get_with_suffix(native_output_path, fmt)):
                     continue
                 logger.trace(f"Exporting {name} to {native_output_path}... (native resolution)")
                 to_write.append(
@@ -2371,6 +2386,8 @@ class ElastixReg(Workflow):
                 )
                 if _get_with_suffix(output_path, fmt).exists() and not overwrite:
                     logger.trace(f"Skipping {name} as it already exists ({output_path}).")
+                    continue
+                if self._is_source_file(_get_with_suffix(output_path, fmt)):
                     continue
                 logger.trace(f"Exporting {name} to {output_path}... (registered)")
                 to_write.append(
@@ -2465,6 +2482,8 @@ class ElastixReg(Workflow):
                     if not overwrite and current:
                         logger.trace(f"Skipping {attached_to} as it is up to date ({output_path}).")
                         continue
+                    if self._is_source_file(output_path):
+                        continue
                     if transform_seq is None:
                         output_path.write_bytes(Path(file).read_bytes())
                         paths.append(output_path)
@@ -2541,6 +2560,8 @@ class ElastixReg(Workflow):
                 )
                 if not overwrite and self._registration_output_is_current(_get_with_suffix(output_path, fmt)):
                     logger.trace(f"Skipping {attach_to_modality_key} as it is up to date ({output_path}).")
+                    continue
+                if self._is_source_file(_get_with_suffix(output_path, fmt)):
                     continue
                 logger.trace(f"Exporting {attached_modality} to {output_path}... (attached)")
                 to_write.append(
@@ -2919,6 +2940,8 @@ class ElastixReg(Workflow):
             output_path = self.image_dir / filename
             if not overwrite and self._registration_output_is_current(output_path.with_suffix(".ome.tiff")):
                 logger.trace(f"Skipping {merge_name} as it is up to date ({output_path}).")
+                continue
+            if self._is_source_file(output_path.with_suffix(".ome.tiff")):
                 continue
 
             logger.trace(f"Writing {merge_name} to {output_path.name}; channel_ids={channel_ids}; as_uint8={as_uint8}")

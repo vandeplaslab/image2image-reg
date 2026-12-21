@@ -10,9 +10,11 @@ import pytest
 import tifffile
 
 from image2image_reg.elastix.transform_sequence import TransformSequence
+from image2image_reg.elastix.transform_utils import identity_elx_transform
 from image2image_reg.models import Export, Preprocessing
 from image2image_reg.utils._test import get_test_file
 from image2image_reg.workflows import ElastixReg
+from image2image_reg.workflows.elastix import _to_transform_sequence
 from image2image_reg.wrapper import ImageWrapper
 
 
@@ -144,6 +146,41 @@ def test_export_attachment_shapes_and_points_without_transform(tmp_path, images)
     paths = obj._export_attachment_points()
     assert paths == [obj.image_dir / points.name]
     assert paths[0].read_bytes() == points.read_bytes()
+
+
+def test_export_overwrite_replaces_attachments_made_with_other_clip(tmp_path, images):
+    """Points exported again with another clip setting replace the earlier export only with `overwrite`."""
+    obj = _make_project(tmp_path, images)
+    points = tmp_path / "data" / "points.csv"
+    points.write_text("cell,x,y\n1,10,20\n2,5000,5000\n")
+    obj.add_attachment_points("a", "points", points)
+    transform_seq = _to_transform_sequence([identity_elx_transform((160, 128), (1.0, 1.0))])
+
+    with patch.object(obj, "_prepare_transform", return_value=(None, transform_seq, None)):
+        (path,) = obj._export_attachment_points(clip="ignore")
+        assert len(path.read_text().splitlines()) == 3
+        assert obj._export_attachment_points(clip="part-remove") == []
+        assert obj._export_attachment_points(clip="part-remove", overwrite=True) == [path]
+    assert len(path.read_text().splitlines()) == 2
+
+
+def test_export_never_overwrites_source_files(tmp_path, images):
+    """Images and attachments located in the output directory are kept, even with `overwrite`."""
+    obj = ElastixReg(name="test", output_dir=tmp_path, cache=True, merge=True)
+    image = _write_image(obj.image_dir / "image.ome.tiff")
+    points = obj.image_dir / "points.csv"
+    points.write_text("x,y\n10,20\n")
+    obj.add_modality("a", image, preprocessing=Preprocessing.basic())
+    obj.add_modality("b", images[1], preprocessing=Preprocessing.basic())
+    obj.add_attachment_points("a", "points", points)
+    before = image.read_bytes(), points.read_bytes()
+
+    transform_seq = _to_transform_sequence([identity_elx_transform((160, 128), (1.0, 1.0))])
+    with patch.object(obj, "_prepare_transform", return_value=(obj.modalities["a"], transform_seq, image)):
+        assert obj._export_registered_images(["a"], overwrite=True) == []
+        assert obj._export_not_registered_images(["a"], overwrite=True) == []
+        assert obj._export_attachment_points(overwrite=True) == []
+    assert (image.read_bytes(), points.read_bytes()) == before
 
 
 def test_load_registered_transform_with_unknown_edge(tmp_path, images):
