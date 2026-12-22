@@ -19,6 +19,7 @@ from koyo.json import default as json_default
 from koyo.json import read_json_data, write_json_data
 from koyo.timer import MeasureTimer
 from koyo.typing import PathLike
+from koyo.utilities import clean_path
 from loguru import logger
 from mpire import WorkerPool
 from tqdm import tqdm
@@ -35,6 +36,8 @@ from image2image_reg.constants import DEFAULT_MAX_REGISTRATION_PIXELS
 from image2image_reg.elastix.quality import (
     RegistrationQuality,
     format_quality,
+    is_better_quality,
+    is_misaligned,
     quality_thumbnail,
     registration_quality,
 )
@@ -352,8 +355,8 @@ class ElastixReg(Workflow):
         Raises
         ------
         ValueError
-            When the project has not been registered, or when the pre-processing of some registrations changed since
-            they were registered (after storing the quality of the others).
+            When the project has not been registered, or when the transforms, images or pre-processing of some
+            registrations changed since they were registered (after storing the quality of the others).
         """
         from image2image_reg.wrapper import parse_registration_cache_extra
 
@@ -376,9 +379,12 @@ class ElastixReg(Workflow):
 
         results, changed = [], []
         for edge in self.registration_nodes:
-            if not edge["registered"] or not edge.get("transforms"):
-                continue
             source, target = edge["modalities"]["source"], edge["modalities"]["target"]
+            if not edge["registered"] or not edge.get("transforms"):
+                if registered_edges.get((source, target), {}).get("registered"):
+                    # registered with other settings, so its transforms were not loaded
+                    changed.append(f"{source} to {target}")
+                continue
             if self._preprocessing_changed(edge, registered_modalities, registered_edges.get((source, target))):
                 logger.warning(
                     f"The pre-processing of {source} or {target} changed since they were registered, so the quality"
@@ -418,8 +424,8 @@ class ElastixReg(Workflow):
         write_json_data(config_path, config)
         if changed:
             raise ValueError(
-                f"Could not measure the quality of the registration of {', '.join(changed)}: the pre-processing"
-                " changed since it was registered. Register again to measure it."
+                f"Could not measure the quality of the registration of {', '.join(changed)}: its transforms, images or"
+                " their pre-processing changed since it was registered. Register again to measure it."
             )
         return results
 
@@ -428,30 +434,87 @@ class ElastixReg(Workflow):
     ) -> bool:
         """Return whether the images of a registration are pre-processed differently than when it was registered.
 
-        Compares the pixel size and pre-processing of both modalities, and the pre-processing overrides of the
-        registration, with those stored in the registered configuration. Settings that were not stored are not
-        compared.
+        Compares the file name, pixel size and pre-processing of both modalities, and the pre-processing overrides of
+        the registration, with those stored in the registered configuration. Settings that were not stored are not
+        compared. The folder of an image can change, as projects are moved.
         """
 
-        def _as_json(value: ty.Any) -> ty.Any:
-            # the same values as they would be stored in the configuration
-            return json.loads(json.dumps(value, default=json_default))
+        def _as_json(preprocessing: Preprocessing | dict | None) -> ty.Any:
+            # the same values as they would be stored in the configuration by this version
+            if not preprocessing:
+                return None
+            if isinstance(preprocessing, dict):
+                preprocessing = Preprocessing(**preprocessing)
+            return json.loads(json.dumps(preprocessing.to_dict(), default=json_default))
 
         for name in (edge["modalities"]["source"], edge["modalities"]["target"]):
             registered = registered_modalities.get(name)
             if registered is None:
                 continue
-            current = _as_json(self.modalities[name].to_dict())
-            if any(current.get(key) != registered.get(key) for key in ("pixel_size", "preprocessing")):
+            modality = self.modalities.get(name)
+            if modality is None:
+                return True
+            if modality.pixel_size != registered.get("pixel_size", modality.pixel_size):
+                return True
+            if _as_json(modality.preprocessing) != _as_json(registered.get("preprocessing")):
+                return True
+            path = registered.get("path")
+            if path and isinstance(modality.path, (str, Path)) and Path(modality.path).name != clean_path(path).name:
                 return True
         if registered_edge is None:
             return False
         for key in ("source_preprocessing", "target_preprocessing"):
-            if key in registered_edge:
-                current = _as_json(edge[key].to_dict()) if edge[key] else None
-                if current != registered_edge[key]:
-                    return True
+            if key in registered_edge and _as_json(edge[key]) != _as_json(registered_edge[key]):
+                return True
         return False
+
+    def _find_changed_sources(self, registered_config: ElastixRegConfig) -> set[str]:
+        """Return the sources whose registration was set up differently than when it was registered.
+
+        Compares the target, transforms, landmarks and pre-processing of each registration, see
+        `_preprocessing_changed`.
+        """
+        previous_landmarks = {
+            path["source"]: {"weight": 0.0, **landmarks}
+            for path in (registered_config.get("registration_paths") or {}).values()
+            if (landmarks := path.get("landmarks"))
+        }
+        registered_modalities = registered_config.get("modalities") or {}
+        registered_edges = {
+            edge["modalities"]["source"]: edge for edge in registered_config.get("registration_graph_edges") or []
+        }
+        changed = set()
+        for node in self.registration_nodes:
+            source = node["modalities"]["source"]
+            registered_edge = registered_edges.get(source)
+            if registered_edge is None:
+                continue
+            reasons = []
+            if registered_edge["modalities"]["target"] != node["modalities"]["target"]:
+                reasons.append("target")
+            if registered_edge.get("params", node["params"]) != node["params"]:
+                reasons.append("transforms")
+            if previous_landmarks.get(source) != _landmark_config(node):
+                reasons.append("landmarks")
+            if self._preprocessing_changed(node, registered_modalities, registered_edge):
+                reasons.append("images or their pre-processing")
+            if reasons:
+                logger.warning(
+                    f"The {' and '.join(reasons)} of the registration of '{source}' changed since it was registered, so"
+                    " it has to be registered again."
+                )
+                changed.add(source)
+        return changed
+
+    def find_outdated_registrations(self) -> set[str]:
+        """Return the sources whose stored registration no longer fits the project, so has to be run again.
+
+        This is the case when the images or settings of any registration on their path changed since it was run.
+        """
+        path = self.project_dir / self.REGISTERED_CONFIG_NAME
+        if not path.exists():
+            return set()
+        return self._paths_using_sources(self._find_changed_sources(read_json_data(path)))
 
     @property
     def is_registered(self) -> bool:
@@ -729,20 +792,7 @@ class ElastixReg(Workflow):
             if not quick and (self.project_dir / self.REGISTERED_CONFIG_NAME).exists():
                 registered_config: ElastixRegConfig = read_json_data(self.project_dir / self.REGISTERED_CONFIG_NAME)
                 logger.trace(f"Loading registered configuration from {self.REGISTERED_CONFIG_NAME}.")
-                previous_landmarks = {
-                    path["source"]: {"weight": 0.0, **landmarks}
-                    for path in (registered_config.get("registration_paths") or {}).values()
-                    if (landmarks := path.get("landmarks"))
-                }
-                current_landmarks = {
-                    node["modalities"]["source"]: _landmark_config(node) for node in self.registration_nodes
-                }
-                changed_sources = {
-                    source
-                    for source in previous_landmarks.keys() | current_landmarks.keys()
-                    if previous_landmarks.get(source) != current_landmarks.get(source)
-                }
-                stale_paths = self._paths_using_sources(changed_sources)
+                stale_paths = self._paths_using_sources(self._find_changed_sources(registered_config))
                 # load transformation data from file
                 transformations = {}
                 for registered_edge in registered_config["registration_graph_edges"] or []:
@@ -1090,7 +1140,7 @@ class ElastixReg(Workflow):
         index = self.find_index_of_registration_path(source, target, through)
         if index is not None:
             if _landmark_config(self.registration_nodes[index]) is not None:
-                self._invalidate_landmark_paths(source)
+                self._discard_registrations(self._paths_using_sources({source}))
             self.registration_nodes.pop(index)
             logger.trace(f"Removed registration path from '{source}' to '{target}' through '{through}'.")
         if source in self.registration_paths:
@@ -1144,7 +1194,7 @@ class ElastixReg(Workflow):
         }
         previous = next((edge for edge in self.registration_nodes if edge["modalities"]["source"] == source), None)
         if previous is not None and _landmark_config(previous) != _landmark_config(node):
-            self._invalidate_landmark_paths(source)
+            self._discard_registrations(self._paths_using_sources({source}))
         self.registration_paths[source] = [target] if not through else [through, target]
         # A source has a single registration path.
         self.registration_nodes[:] = [edge for edge in self.registration_nodes if edge is not previous]
@@ -1158,12 +1208,11 @@ class ElastixReg(Workflow):
             source for source, hops in self.transform_path_map.items() if any(hop["source"] in sources for hop in hops)
         }
 
-    def _invalidate_landmark_paths(self, source: str) -> None:
-        """Discard registration results that depend on the edited landmark settings."""
-        stale_paths = self._paths_using_sources({source})
+    def _discard_registrations(self, sources: ty.Collection[str]) -> None:
+        """Discard the registration results of the given sources, so that they are registered again."""
         for node in self.registration_nodes:
             name = node["modalities"]["source"]
-            if name in stale_paths:
+            if name in sources:
                 node.update(registered=False, transforms=None, transform_tag=None, quality=None)
                 self.transformations.pop(name, None)
 
@@ -1355,16 +1404,18 @@ class ElastixReg(Workflow):
             self.preprocessed_cache["iterations"][key] = iteration_data
         logger.info(f"Generated figures for {key} in {timer}.")
 
-    def _collate_transformations(self, strict: bool = False) -> dict[str, dict]:
+    def _collate_transformations(
+        self, strict: bool = False, sources: ty.Collection[str] | None = None
+    ) -> dict[str, dict]:
         """Chain the registered edges of each registration path into one transform sequence per modality.
 
         A path with a missing hop is never returned as a shorter chain: it raises when `strict` is set, otherwise the
-        modality is skipped with a warning.
+        modality is skipped with a warning. Only the paths of `sources` are returned when they are given.
         """
         transforms = {}
         edge_modality_pairs = [v["modalities"] for v in self.registration_nodes]
         for modality, edges in self.transform_path_map.items():
-            if not edges:
+            if not edges or (sources is not None and modality not in sources):
                 continue
             edge_transforms: list[TransformPair] = [
                 self.registration_nodes[edge_modality_pairs.index(edge)]["transforms"] for edge in edges
@@ -1427,7 +1478,7 @@ class ElastixReg(Workflow):
         registration_pixel_size: float | None = None,
     ) -> None:
         """Pre-process all images."""
-        # TODO: add multi-core support
+        # one at a time: on images of up to 24000x24000 pixels, starting worker processes took longer than they saved
         self.set_logger()
 
         with MeasureTimer() as timer:
@@ -1460,15 +1511,21 @@ class ElastixReg(Workflow):
         linear_pixel_size: float | None = None,
         nonlinear_pixel_size: float | None = None,
         registration_pixel_size: float | None = None,
+        overwrite: bool = False,
+        retry: bool = True,
     ) -> None:
         """Co-register images.
+
+        Each registration is saved as soon as it is finished. One that fails does not stop the others, except those
+        whose path goes through it: the project is registered as far as possible, and an error is raised at the end.
+        Calling this again only runs the registrations that are missing.
 
         Parameters
         ----------
         n_parallel : int
             Number of parallel pre-processing workers.
         preprocess_first : bool
-            Pre-process all images before registering.
+            Pre-process all images before registering, when the project caches them.
         histogram_match : bool
             Match image histograms before co-registering.
         max_registration_pixels : int, optional
@@ -1494,6 +1551,17 @@ class ElastixReg(Workflow):
             Pixel size (in physical units, e.g. 1 um) of the registration inputs. Each image is read from the coarsest
             pyramid level whose pixel size does not exceed it, which bounds the memory of elastix. By default the
             native resolution is used. `max_registration_pixels` is applied on top of it.
+        overwrite : bool
+            Register every path again, also those that were registered before.
+        retry : bool
+            Register again with `auto_initialize` and `auto_mask` when elastix fails or the quality check finds the
+            images misaligned (see `is_misaligned`), and keep the better of the two results. Not used for a source
+            with a manual alignment or landmarks.
+
+        Raises
+        ------
+        RuntimeError
+            When some of the registrations failed, after the others were registered and saved.
 
         Notes
         -----
@@ -1507,114 +1575,217 @@ class ElastixReg(Workflow):
         A registration path with landmarks starts from the transform fitted to them instead, and is also constrained
         by them when its landmark weight is above zero, see `add_registration_path`.
         """
-        # TODO: add multi-core support
         self.set_logger()
         # check whether registration nodes have been specified
         if not self.registration_nodes:
             raise ValueError("No registration paths have been defined.")
+        if overwrite:
+            self._discard_registrations(self.registration_paths)
         if self.is_registered:
-            logger.info("Project has already been registered.")
+            logger.info("Project has already been registered. Use `overwrite` to register it again.")
             return
         errors = self._check_through_modalities() + self._check_chain_spatial_frames()
         if errors:
             raise ValueError("Cannot register the project:\n" + "\n".join(errors))
 
         self.save(registered=False)
-        if preprocess_first:
-            self.preprocess(
-                n_parallel=n_parallel,
-                max_registration_pixels=max_registration_pixels,
-                registration_pixel_size=registration_pixel_size,
-            )
+        # without a cache the images would only be pre-processed twice
+        if preprocess_first and self.cache_images:
+            try:
+                self.preprocess(
+                    n_parallel=n_parallel,
+                    quick=True,
+                    max_registration_pixels=max_registration_pixels,
+                    registration_pixel_size=registration_pixel_size,
+                )
+            except Exception as exc:  # noqa: BLE001 - only the registrations of that image have to fail
+                logger.error(f"Could not pre-process all images: {exc}")
 
-        # compute transformation information
+        # compute transformation information, starting next to the final targets: a registration is then only saved
+        # once the rest of its path exists
+        failed: dict[str, Exception] = {}
         for edge in tqdm(
-            reversed(self.registration_nodes),
+            sorted(reversed(self.registration_nodes), key=self._n_hops_to_target),
             desc="Registering nodes...",
-            total=len(self.registration_nodes),
         ):
+            source, target = edge["modalities"]["source"], edge["modalities"]["target"]
             if edge["registered"]:
-                logger.trace(
-                    f"Skipping registration for {edge['modalities']['source']} to {edge['modalities']['target']}.",
-                )
+                logger.trace(f"Skipping registration for {source} to {target}.")
                 continue
-
-            # retrieve modalities
-            source = edge["modalities"]["source"]
-            source_modality = deepcopy(self.modalities[source])
-            source_preprocessing = edge["source_preprocessing"]
-            target = edge["modalities"]["target"]
-            target_modality = deepcopy(self.modalities[target])
-            target_preprocessing = edge["target_preprocessing"]
-
-            # a manual alignment of the source starts the registration instead of being resampled into its image
-            deferred = self._deferred_alignment(source, source_preprocessing)
-            source_wrapper = self._preprocess_image(
-                source_modality,
-                deferred or source_preprocessing,
-                max_registration_pixels=max_registration_pixels,
-                registration_pixel_size=registration_pixel_size,
-            )
-            target_wrapper = self._preprocess_image(
-                target_modality,
-                target_preprocessing,
-                max_registration_pixels=max_registration_pixels,
-                registration_pixel_size=registration_pixel_size,
-            )
-            initial_transform = None
-            landmarks = edge.get("landmarks")
-            if landmarks is not None:
-                # landmarks replace a manual alignment: their fit between the registered images is the start
-                landmarks = (
-                    _landmarks_to_physical(landmarks[0], target_wrapper),
-                    _landmarks_to_physical(landmarks[1], source_wrapper),
+            blocked = [hop["source"] for hop in self.transform_path_map.get(source, []) if hop["source"] in failed]
+            if blocked:
+                logger.error(f"Skipping registration of {source} to {target} as that of {blocked[0]} failed.")
+                failed[source] = failed[blocked[0]]
+                continue
+            try:
+                self._register_edge(
+                    edge,
+                    histogram_match=histogram_match,
+                    max_registration_pixels=max_registration_pixels,
+                    minimum_pyramid_size=minimum_pyramid_size,
+                    initialize_with_mask=initialize_with_mask,
+                    auto_initialize=auto_initialize,
+                    auto_mask=auto_mask,
+                    linear_pixel_size=linear_pixel_size,
+                    nonlinear_pixel_size=nonlinear_pixel_size,
+                    registration_pixel_size=registration_pixel_size,
+                    retry=retry,
                 )
-            elif deferred is not None:
-                initial_transform = _alignment_transforms(
-                    source_preprocessing or source_modality.preprocessing, deferred, source_wrapper.image
-                )
+            except Exception as exc:  # noqa: BLE001 - reported once the other registrations are finished
+                logger.exception(f"Registration of {source} to {target} failed.")
+                failed[source] = exc
+                continue
+            # save every path that the registration completes, so that an interrupted run can be continued
+            registered = {node["modalities"]["source"] for node in self.registration_nodes if node["registered"]}
+            completed = {
+                name
+                for name in self._paths_using_sources({source})
+                if all(hop["source"] in registered for hop in self.transform_path_map[name])
+            }
+            self.transformations.update(self._collate_transformations(strict=True, sources=completed))
+            self._write_transformations()
+            self.save(registered=True)
 
-            # the images are released during the registration, so its quality is measured on thumbnails
-            thumbnails = quality_thumbnail(source_wrapper.image), quality_thumbnail(target_wrapper.image)
-
-            # create registration directory
-            registration_dir = self.progress_dir / f"{source}-{target}_reg_output"
-            registration_dir.mkdir(exist_ok=True, parents=True)
-
-            # register images
-            registration, initial = self._coregister_images(
-                source_wrapper,
-                target_wrapper,
-                edge["params"],
-                registration_dir,
-                histogram_match=histogram_match,
-                max_registration_pixels=max_registration_pixels,
-                minimum_pyramid_size=minimum_pyramid_size,
-                initialize_with_mask=initialize_with_mask,
-                initial_transform=initial_transform,
-                landmarks=landmarks,
-                landmark_weight=edge.get("landmark_weight", 0.0),
-                auto_initialize=auto_initialize,
-                auto_mask=auto_mask,
-                linear_pixel_size=linear_pixel_size,
-                nonlinear_pixel_size=nonlinear_pixel_size,
-            )
-            edge["transforms"] = {"registration": registration, "initial": initial}
-            edge["registered"] = True
-            edge["transform_tag"] = f"{source}_to_{target}_transformations.json"
-            edge["quality"] = _measure_quality(*thumbnails, registration, len(edge["params"]))
-            if edge["quality"] is not None:
-                log = logger.info if edge["quality"]["status"] == "pass" else logger.warning
-                log(f"Quality of the registration of {source} to {target}: {format_quality(edge['quality'])}")
-
-            # load plot data
-            self._generate_figures(source, target, registration_dir)
-
+        if failed:
+            if (self.project_dir / self.REGISTERED_CONFIG_NAME).exists():
+                # a previous result must not be taken for that of a registration that failed now
+                self.save(registered=True)
+            error = next(iter(failed.values()))
+            message = f"Registration of {', '.join(failed)} failed: {error}"
+            raise RuntimeError(message) from error
         # collect transformations
         self.transformations = self._collate_transformations(strict=True)
         # save transformations
         self.save_transformations()
         self.save(registered=True)
+
+    def _n_hops_to_target(self, edge: RegistrationNode) -> int:
+        """Return the number of registrations between the source of a registration and its final target."""
+        return len(self.transform_path_map.get(edge["modalities"]["source"], []))
+
+    def _register_edge(
+        self,
+        edge: RegistrationNode,
+        max_registration_pixels: int | None,
+        registration_pixel_size: float | None,
+        auto_initialize: bool,
+        auto_mask: bool,
+        retry: bool,
+        **kwargs: ty.Any,
+    ) -> None:
+        """Pre-process and register one pair of images and store the result in `edge`, see `register`."""
+        # retrieve modalities
+        source = edge["modalities"]["source"]
+        source_preprocessing = edge["source_preprocessing"]
+        target = edge["modalities"]["target"]
+
+        # a manual alignment of the source starts the registration instead of being resampled into its image
+        deferred = self._deferred_alignment(source, source_preprocessing)
+
+        def _get_wrappers() -> tuple[ImageWrapper, ImageWrapper]:
+            source_wrapper = self._preprocess_image(
+                deepcopy(self.modalities[source]),
+                deferred or source_preprocessing,
+                max_registration_pixels=max_registration_pixels,
+                registration_pixel_size=registration_pixel_size,
+            )
+            target_wrapper = self._preprocess_image(
+                deepcopy(self.modalities[target]),
+                edge["target_preprocessing"],
+                max_registration_pixels=max_registration_pixels,
+                registration_pixel_size=registration_pixel_size,
+            )
+            return source_wrapper, target_wrapper
+
+        source_wrapper, target_wrapper = _get_wrappers()
+        initial_transform = None
+        landmarks = edge.get("landmarks")
+        if landmarks is not None:
+            # landmarks replace a manual alignment: their fit between the registered images is the start
+            landmarks = (
+                _landmarks_to_physical(landmarks[0], target_wrapper),
+                _landmarks_to_physical(landmarks[1], source_wrapper),
+            )
+        elif deferred is not None:
+            initial_transform = _alignment_transforms(
+                source_preprocessing or self.modalities[source].preprocessing, deferred, source_wrapper.image
+            )
+        # the automatic start replaces neither landmarks nor a manual alignment
+        can_retry = (
+            retry
+            and not (auto_initialize and auto_mask)
+            and landmarks is None
+            and not initial_transform
+            and not _is_pre_aligned(
+                source_wrapper.preprocessing or source_wrapper.modality.preprocessing,
+                target_wrapper.preprocessing or target_wrapper.modality.preprocessing,
+            )
+        )
+
+        # the images are released during the registration, so its quality is measured on thumbnails
+        thumbnails = quality_thumbnail(source_wrapper.image), quality_thumbnail(target_wrapper.image)
+
+        def _run(
+            wrappers: tuple[ImageWrapper, ImageWrapper], directory: Path, auto_initialize: bool, auto_mask: bool
+        ) -> tuple[TransformSequence, TransformSequence | None, RegistrationQuality | None]:
+            directory.mkdir(exist_ok=True, parents=True)
+            registration, initial = self._coregister_images(
+                *wrappers,
+                edge["params"],
+                directory,
+                max_registration_pixels=max_registration_pixels,
+                initial_transform=initial_transform,
+                landmarks=landmarks,
+                landmark_weight=edge.get("landmark_weight", 0.0),
+                auto_initialize=auto_initialize,
+                auto_mask=auto_mask,
+                **kwargs,
+            )
+            quality = _measure_quality(*thumbnails, registration, len(edge["params"]))
+            if quality is not None:
+                log = logger.info if quality["status"] == "pass" else logger.warning
+                log(f"Quality of the registration of {source} to {target}: {format_quality(quality)}")
+            return registration, initial, quality
+
+        # create registration directory
+        registration_dir = self.progress_dir / f"{source}-{target}_reg_output"
+        # register images
+        error, result = None, None
+        try:
+            result = _run((source_wrapper, target_wrapper), registration_dir, auto_initialize, auto_mask)
+        except RuntimeError as exc:
+            # raised by elastix, e.g. when the images do not overlap at the start
+            if not can_retry:
+                raise
+            logger.warning(f"Registration of {source} to {target} failed: {exc}")
+            error = exc
+        if can_retry and (result is None or is_misaligned(result[2])):
+            logger.info(f"Registering {source} to {target} again from an automatic start, within the tissue.")
+            retry_dir = self.progress_dir / f"{source}-{target}_retry_reg_output"
+            try:
+                retried = _run(_get_wrappers(), retry_dir, auto_initialize=True, auto_mask=True)
+            except Exception as exc:  # noqa: BLE001 - the first registration is kept
+                logger.warning(f"Could not register {source} to {target} again: {exc}")
+            else:
+                if result is None or is_better_quality(retried[2], result[2]):
+                    logger.info(f"Kept the second registration of {source} to {target}.")
+                    result, registration_dir = retried, retry_dir
+                else:
+                    logger.info(f"Kept the first registration of {source} to {target}.")
+        if result is None:
+            raise error  # type: ignore[misc]
+        registration, initial, quality = result
+
+        edge["transforms"] = {"registration": registration, "initial": initial}
+        edge["registered"] = True
+        edge["transform_tag"] = f"{source}_to_{target}_transformations.json"
+        edge["quality"] = quality
+
+        # load plot data
+        try:
+            self._generate_figures(source, target, registration_dir)
+        except Exception as exc:  # noqa: BLE001 - the registration itself succeeded
+            logger.warning(f"Could not generate the figures of the registration of {source} to {target}: {exc}")
 
     def clear(
         self,
@@ -1700,8 +1871,14 @@ class ElastixReg(Workflow):
             logger.warning("Cannot save transformation as not all modalities have been registered.")
             return None
 
+        return self._write_transformations()
+
+    def _write_transformations(self) -> list[Path]:
+        """Write the transformations of the paths that have been registered, and of the images attached to them."""
         out = []
         for source_modality in self.registration_paths:
+            if source_modality not in self.transformations:
+                continue
             logger.trace(f"Saving transformations for {source_modality}...")
             target_modalities = self.registration_paths[source_modality]
             target_modality = target_modalities[-1]
@@ -1715,7 +1892,7 @@ class ElastixReg(Workflow):
 
         not_registered_modalities = self._find_not_registered_modalities()
         for attached_modality, attached_to_modality in self.attachment_images.items():
-            if attached_to_modality not in not_registered_modalities:
+            if attached_to_modality not in not_registered_modalities and attached_to_modality in self.transformations:
                 target_modalities = self.registration_paths[attached_to_modality]
                 target_modality = target_modalities[-1]
                 output_path = (

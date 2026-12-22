@@ -7,10 +7,11 @@ import typing as ty
 import click
 from image2image_io.cli._common import as_uint8_, bbox_, overwrite_
 from image2image_io.enums import WriterMode
-from koyo.click import Parameter, cli_parse_paths_sort, print_parameters
+from koyo.click import Parameter, print_parameters
 from koyo.timer import MeasureTimer
 from loguru import logger
 
+from image2image_reg.cli._common import cli_parse_paths_in_order
 from image2image_reg.workflows.merge import SUPPORTED_MERGE_FORMATS
 
 EMPTY_CHANNEL_ID_MESSAGE = "Channel ids cannot contain empty entries."
@@ -109,12 +110,12 @@ merge_fmt_ = click.option(
 @click.option(
     "-p",
     "--path",
-    help="Path to images to be merged.",
+    help="Path to images to be merged, in the order their channels should be written.",
     type=click.UNPROCESSED,
     show_default=True,
     required=True,
     multiple=True,
-    callback=cli_parse_paths_sort,
+    callback=cli_parse_paths_in_order,
 )
 @click.option(
     "-n",

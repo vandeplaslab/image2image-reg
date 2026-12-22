@@ -91,6 +91,49 @@ Utility:
   transform  Transform command.
 ```
 
+## Elastix registration
+
+Register one or more images to a reference in one step:
+
+```bash
+i2reg elastix quick --reference he.ome.tiff --output_dir registration af.ome.tiff ihc.ome.tiff
+```
+
+This creates the project `registration/he.elastix` and pre-processes RGB images on a light background as brightfield
+and all others as fluorescence. It then registers each image, exports it on the grid of the reference and writes
+`registration-quality.html` to the project. Rigid and affine registration are used by default. Add a non-linear step
+with `-R rigid -R affine -R nl`.
+
+The same can be done step by step, which gives access to all settings:
+
+```bash
+i2reg elastix new -n sample -o projects
+i2reg elastix add-image -p projects/sample.elastix -n he -i he.ome.tiff -P brightfield
+i2reg elastix add-image -p projects/sample.elastix -n af -i af.ome.tiff -P fluorescence
+i2reg elastix add-path -p projects/sample.elastix -s af -t he -R rigid -R affine
+i2reg elastix register -p projects/sample.elastix
+```
+
+Every registration is saved when it finishes. Running `register` again only runs those that are missing, or whose
+images, pre-processing or registration steps changed. Use `--overwrite` to run them all. A registration that
+leaves the images misaligned is repeated once from an automatic start and the better of the two is kept, unless
+`--no_retry` is given.
+
+Reuse the settings of a project for other samples, each in its own directory. Then register them and review the
+results on one page, worst first:
+
+```bash
+i2reg elastix from-template -t projects/sample.elastix -o projects -f "he=*_HE.ome.tiff" -f "af=*_AF.ome.tiff" samples/*
+i2reg elastix register -p "projects/*.elastix"
+i2reg elastix report -p "projects/*.elastix" -o report.html
+```
+
+Masks, crops, manual alignments, landmarks and attached files are not taken from the template, as they fit only its
+own images. Pixel sizes are read from the new images. One of exactly 1 um cannot be told from a missing one, so the
+template's is used instead with a warning; use e.g. `--pixel_size he=1` to set it. The report also writes `report.csv`
+with the same measures. Registrations whose images or settings changed since they were run are listed as not
+registered.
+
 ## Fiducial registration
 
 Register each moving image directly to a common 2D reference. Use pyramidal TIFF or OME-Zarr for large slides so

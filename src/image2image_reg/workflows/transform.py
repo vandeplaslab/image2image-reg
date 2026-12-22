@@ -21,12 +21,15 @@ def transform_elastix(
     pixel_size: float | None = None,
     inverse: bool = False,
 ) -> list[Path]:
-    """Transform files."""
+    """Transform images, points and shapes with an exported transformation; images are written tile by tile.
+
+    Files that cannot be read are skipped with an error. Returns the paths of the written files.
+    """
     from image2image_io.readers import get_simple_reader
-    from image2image_io.writers import OmeTiffWriter
 
     from image2image_reg.elastix.transform import transform_attached_point, transform_attached_shape
     from image2image_reg.elastix.transform_sequence import TransformSequence
+    from image2image_reg.workflows.elastix import _write_tiled_image
 
     # load transformation
     transform_seq = TransformSequence.from_final(transform_file)
@@ -39,6 +42,8 @@ def transform_elastix(
     files_ = []
     for file in files:
         file = Path(file)
+        if not suffix and file.resolve().parent == output_dir.resolve():
+            raise ValueError(f"Transforming '{file}' would overwrite it. Use a suffix or another output directory.")
         try:
             reader = get_simple_reader(file, init_pyramid=False, auto_pyramid=False)
         except Exception as e:
@@ -47,15 +52,8 @@ def transform_elastix(
 
         # export image/points/shapes
         if reader.reader_type == "image":
-            writer = OmeTiffWriter(reader, transformer=transform_seq)  # type: ignore[arg-type]
             name = file.stem.replace(".ome", "") + suffix
-            path = writer.write(
-                name,
-                output_dir=output_dir,
-                as_uint8=as_uint8,
-                tile_size=tile_size,
-                overwrite=True,
-            )
+            path = _write_tiled_image(reader, transform_seq, name, output_dir, as_uint8=as_uint8, tile_size=tile_size)
             files_.append(path)
         elif reader.reader_type == "points":
             if pixel_size is None:

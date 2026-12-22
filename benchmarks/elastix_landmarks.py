@@ -47,13 +47,20 @@ from image2image_reg.models import Preprocessing
 from image2image_reg.workflows import ElastixReg
 from image2image_reg.workflows.fiducial import load_landmarks
 
-# keyword arguments of `ElastixReg.register` for each configuration
+# keyword arguments of `ElastixReg.register` for each configuration; only "retry" registers failed pairs a second time
 CONFIGS: dict[str, dict[str, ty.Any]] = {
-    "baseline": {},
-    "start": {"auto_initialize": True},
-    "mask": {"auto_mask": True},
-    "schedule": {"linear_pixel_size": 2.0, "nonlinear_pixel_size": 8.0},
-    "all": {"auto_initialize": True, "auto_mask": True, "linear_pixel_size": 2.0, "nonlinear_pixel_size": 8.0},
+    "baseline": {"retry": False},
+    "retry": {"retry": True},
+    "start": {"retry": False, "auto_initialize": True},
+    "mask": {"retry": False, "auto_mask": True},
+    "schedule": {"retry": False, "linear_pixel_size": 2.0, "nonlinear_pixel_size": 8.0},
+    "all": {
+        "retry": False,
+        "auto_initialize": True,
+        "auto_mask": True,
+        "linear_pixel_size": 2.0,
+        "nonlinear_pixel_size": 8.0,
+    },
 }
 
 # name: (counter-clockwise rotation in degrees, mirrored, shift as a fraction of the image size)

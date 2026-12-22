@@ -375,7 +375,19 @@ class ImageWrapper:
     def check_cache(self, cache_dir: PathLike, use_cache: bool = True, extra: str | None = None) -> bool:
         """Check the image cache."""
         filename = self.get_cache_path(self.modality, cache_dir, extra=extra, preprocessing=self.preprocessing)
-        return bool(use_cache and filename.exists())
+        if not use_cache or not filename.exists():
+            return False
+        # the file name only depends on the pre-processing; caches made before this file was added are kept
+        source = filename_with_suffix(filename, "source", ".json")
+        return not source.exists() or read_json_data(source) == self._cache_source()
+
+    def _cache_source(self) -> dict[str, ty.Any]:
+        """Return the image file and pixel size a cached image is made from."""
+        path = self.modality.path
+        return {
+            "file": Path(path).name if isinstance(path, (str, Path)) else None,
+            "pixel_size": self.modality.pixel_size,
+        }
 
     def save_cache(self, cache_dir: PathLike, use_cache: bool = True, extra: str | None = None) -> None:
         """Save the image to the cache."""
@@ -408,6 +420,7 @@ class ImageWrapper:
                 filename_with_suffix(filename, "registration_pixel_cap", ".json"),
                 {"factor": self.registration_pixel_cap_factor},
             )
+            write_json_data(filename_with_suffix(filename, "source", ".json"), self._cache_source())
             # TIFF stores the spacing as a rational number, which changes it slightly (e.g. 1.0 -> 1.000000015)
             write_json_data(filename_with_suffix(filename, "spacing", ".json"), list(self.image.GetSpacing()))
             # write mask

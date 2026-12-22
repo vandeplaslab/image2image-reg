@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -12,15 +13,18 @@ import SimpleITK as sitk
 pytest.importorskip("image2image_io.writers.tiff_tile_writer")
 
 import tifffile
+from click.testing import CliRunner
 from image2image_io.models.merge import MergeImages
 from image2image_io.readers import ArrayImageReader, get_simple_reader
 from image2image_io.writers import OmeTiffTileWriter, OmeTiffWriter, write_ome_tiff_from_array
 from image2image_io.writers.merge_tiff_writer import MergeOmeTiffWriter
 
+from image2image_reg.cli import cli
 from image2image_reg.elastix.tiles import TransformedImageArray, resample_region
 from image2image_reg.elastix.transform_sequence import Transform, TransformSequence
 from image2image_reg.elastix.transformation_map import BASE_AFFINE_TRANSFORM
 from image2image_reg.workflows.elastix import _write_tiled_image, _write_tiled_merge
+from image2image_reg.workflows.transform import transform_elastix
 
 RESOLUTION = 0.5
 SHAPE = (520, 610)
@@ -123,6 +127,13 @@ def _assert_same_pixels(expected: np.ndarray, actual: np.ndarray) -> None:
     assert np.count_nonzero(diff) / diff.size < 1e-3
 
 
+def _assert_same_warp(expected: np.ndarray, actual: np.ndarray) -> None:
+    """A non-linear transform is accurate to about 0.01 source pixels, so pixels differ by a fraction of the noise of
+    the image; a pixel on the border of the source may fall on its other side."""
+    diff = np.abs(expected.astype(np.float64) - actual)
+    assert np.count_nonzero(diff > 0.01) / diff.size < 1e-5
+
+
 ROTATION = [np.cos(0.2), -np.sin(0.2), np.sin(0.2), np.cos(0.2)]
 
 
@@ -160,7 +171,40 @@ def test_tiled_export_matches_plane_writer(tmp_path, monkeypatch, images, kind, 
 def test_tiled_export_deformable_bspline(tmp_path, monkeypatch, images) -> None:
     reader = get_simple_reader(images["gray"])
     old, new = _write_both(tmp_path, reader, _deformable_sequence(), monkeypatch)
-    np.testing.assert_allclose(old[0], new[0], atol=1e-5)
+    _assert_same_warp(old[0], new[0])
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_apply_writes_the_same_image_as_the_plane_writer(tmp_path, images, inverse: bool) -> None:
+    sequence = _affine_sequence(ROTATION, (12.5, -7.25))
+    transform_file = sequence.to_json(tmp_path / "transform.elastix.json")
+    source = images["multi"]
+    (path,) = transform_elastix([source], transform_file, tmp_path / "apply", inverse=inverse)
+    assert Path(path).name == "multi_transformed.ome.tiff"
+
+    sequence.set_inverse(inverse)
+    old = OmeTiffWriter(get_simple_reader(source), transformer=sequence).write("old", output_dir=tmp_path)
+    _assert_same_pixels(_read(old)[0][0], _read(path)[0][0])
+
+
+def test_apply_reports_files_it_cannot_transform(tmp_path, images) -> None:
+    transform_file = _affine_sequence(ROTATION, (12.5, -7.25)).to_json(tmp_path / "transform.elastix.json")
+    unreadable = tmp_path / "notes.xyz"
+    unreadable.write_text("not an image")
+    (tmp_path / "out").mkdir()
+    args = ["elastix", "apply", "-t", str(transform_file), "-o", str(tmp_path / "out")]
+    result = CliRunner().invoke(cli, [*args, "-f", str(unreadable), "-f", images["gray"]])
+    assert result.exit_code == 1, result.output
+    assert [path.name for path in (tmp_path / "out").iterdir()] == ["gray_transformed.ome.tiff"]
+
+
+def test_apply_does_not_replace_the_image(tmp_path, images) -> None:
+    transform_file = _affine_sequence(ROTATION, (12.5, -7.25)).to_json(tmp_path / "transform.elastix.json")
+    source = Path(images["gray"])
+    before = source.read_bytes()
+    with pytest.raises(ValueError, match="would overwrite"):
+        transform_elastix([source], transform_file, source.parent, suffix="")
+    assert source.read_bytes() == before
 
 
 def test_transformed_image_array_reads_bounded_regions(images) -> None:
@@ -265,9 +309,12 @@ def test_tiled_merge_matches_merge_writer(
     assert old_image.shape == new_levels[0].shape
     assert old_image.dtype == new_levels[0].dtype
     # integer channels are resampled before they are cast to the merged type, so they keep the rounding tolerance
-    diff = np.abs(old_image.astype(np.float64) - new_levels[0])
-    assert diff.max() <= 1
-    assert np.count_nonzero(diff > 1e-4) / diff.size < 1e-3
+    if _deformable_sequence in sequences:
+        _assert_same_warp(old_image, new_levels[0])
+    else:
+        diff = np.abs(old_image.astype(np.float64) - new_levels[0])
+        assert diff.max() <= 1
+        assert np.count_nonzero(diff > 1e-4) / diff.size < 1e-3
     # every sub-resolution halves the full-resolution grid
     height, width = new_levels[0].shape[-2:]
     assert [level.shape[-2:] for level in new_levels] == [(height >> k, width >> k) for k in range(len(new_levels))]

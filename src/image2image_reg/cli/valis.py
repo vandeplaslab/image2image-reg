@@ -10,7 +10,6 @@ import click
 from click_groups import GroupedGroup
 from koyo.click import (
     Parameter,
-    cli_parse_paths_sort,
     exit_with_error,
     print_parameters,
     warning_msg,
@@ -22,11 +21,13 @@ from loguru import logger
 
 from image2image_reg.cli._common import (
     ALLOW_EXTRA_ARGS,
+    add_pixel_size_,
     as_uint8_,
     attach_image_,
     attach_points_,
     attach_shapes_,
     attach_to_,
+    cli_parse_paths_in_order,
     clip_,
     files_,
     fmt_,
@@ -167,6 +168,7 @@ if is_installed("image2image_valis"):
         default=True,
         show_default=True,
     )
+    @overwrite_
     @modality_single_
     @output_dir_
     @valis.command("new", help_group="Project")
@@ -182,8 +184,9 @@ if is_installed("image2image_valis"):
         non_rigid_method: str,
         micro: bool,
         fraction: float,
+        overwrite: bool,
     ) -> None:
-        """Create a new project."""
+        """Create a new project. An existing one is only replaced when --overwrite is set."""
         from image2image_reg.cli.elastix import new_runner
 
         new_runner(
@@ -199,6 +202,7 @@ if is_installed("image2image_valis"):
             non_rigid_method=non_rigid_method,
             micro_registration=micro,
             micro_registration_fraction=fraction,
+            overwrite=overwrite,
         )
 
     @project_path_single_
@@ -255,8 +259,9 @@ if is_installed("image2image_valis"):
         show_default=True,
         multiple=True,
         required=True,
-        callback=cli_parse_paths_sort,
+        callback=cli_parse_paths_in_order,
     )
+    @add_pixel_size_
     @modality_multi_
     @project_path_single_
     @valis.command("add-image", help_group="Project", aliases=["ai"])
@@ -267,9 +272,10 @@ if is_installed("image2image_valis"):
         preprocessing: ty.Sequence[str],
         method: str,
         reference: bool,
+        pixel_size: ty.Sequence[float],
         overwrite: bool = False,
     ) -> None:
-        """Add images to the project."""
+        """Add images to the project. The first name belongs to the first image, and so on."""
         from image2image_reg.cli.elastix import add_modality_runner
 
         add_modality_runner(
@@ -281,6 +287,7 @@ if is_installed("image2image_valis"):
             methods=method,
             valis=True,
             reference=reference,
+            pixel_sizes=pixel_size,
         )
 
     @attach_image_
