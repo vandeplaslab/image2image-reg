@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import itertools
 import json
 import re
@@ -802,6 +803,12 @@ class ElastixReg(Workflow):
                         continue
                     if source in stale_paths or not registered_edge.get("registered", True):
                         continue
+                    if registered_edge.get("target_pixel_cap_factor") is None:
+                        # saved before it was stored for each registration
+                        factors = registered_config.get("registration_pixel_cap_factors") or {}
+                        registered_edge["target_pixel_cap_factor"] = factors.get(
+                            registered_edge["modalities"]["target"]
+                        )
                     target = self.registration_paths[source][-1]
                     transforms_seq = self._load_registered_transform(
                         registered_edge,
@@ -880,6 +887,7 @@ class ElastixReg(Workflow):
             edge_["transforms"] = {"registration": transforms_partial_seq, "initial": initial_transforms_seq}
             edge_["registered"] = True
             edge_["quality"] = edge.get("quality")
+            edge_["target_pixel_cap_factor"] = edge.get("target_pixel_cap_factor")
             edge_["transform_tag"] = f"{source}_to_{target}_transformations.json"
             self.registration_nodes[index] = edge_
         logger.trace(f"Restored previous transformation data for {source} - {target} in {timer()}")
@@ -1635,6 +1643,7 @@ class ElastixReg(Workflow):
                 logger.exception(f"Registration of {source} to {target} failed.")
                 failed[source] = exc
                 continue
+            self._delete_previews(self._paths_using_sources({source}))
             # save every path that the registration completes, so that an interrupted run can be continued
             registered = {node["modalities"]["source"] for node in self.registration_nodes if node["registered"]}
             completed = {
@@ -1658,6 +1667,15 @@ class ElastixReg(Workflow):
         # save transformations
         self.save_transformations()
         self.save(registered=True)
+
+    def _delete_previews(self, sources: ty.Iterable[str]) -> None:
+        """Delete the overlays and zoomed-in crops of the given sources, which show their previous registration."""
+        from image2image_reg.utils.utilities import _safe_delete
+
+        for source in map(glob.escape, sources):
+            for pattern in (f"overlap_{source}_to_*.png", f"zoom/zoom_{source}_to_*.png"):
+                for path in self.overlap_dir.glob(pattern):
+                    _safe_delete(path)
 
     def _n_hops_to_target(self, edge: RegistrationNode) -> int:
         """Return the number of registrations between the source of a registration and its final target."""
@@ -1780,6 +1798,7 @@ class ElastixReg(Workflow):
         edge["registered"] = True
         edge["transform_tag"] = f"{source}_to_{target}_transformations.json"
         edge["quality"] = quality
+        edge["target_pixel_cap_factor"] = target_wrapper.registration_pixel_cap_factor
 
         # load plot data
         try:
@@ -2850,11 +2869,15 @@ class ElastixReg(Workflow):
         output_spacing, output_size = self._get_output_grid_for_modality(modality_key)
         transform_seq.set_output_spacing(output_spacing, output_size)
 
-    def _needs_output_grid_reset(self, modality: Modality) -> bool:
-        """Return whether output grid differs from the raw elastix registration grid."""
+    def _needs_output_grid_reset(self, source: str, modality: Modality) -> bool:
+        """Return whether the output grid differs from the raw elastix registration grid of a source to `modality`."""
         if modality.preprocessing and modality.preprocessing.downsample > 1:
             return True
-        return self._get_registration_pixel_cap_factor(modality.name) != 1.0
+        # the target can have been registered to other sources since, with another pixel cap
+        hops = self.transform_path_map.get(source, [])[-1:]
+        last_hop = next((edge for edge in self.registration_nodes if edge["modalities"] in hops), {})
+        factors = (last_hop.get("target_pixel_cap_factor"), self._get_registration_pixel_cap_factor(modality.name))
+        return any(factor not in (None, 1.0) for factor in factors)
 
     def _prepare_registered_transform(
         self,
@@ -2894,7 +2917,7 @@ class ElastixReg(Workflow):
                 self._apply_output_grid_for_modality(transform_seq, final_modality_key)
         elif preprocessing_modality.output_pixel_size:
             transform_seq.set_output_spacing(preprocessing_modality.output_pixel_size)
-        elif self._needs_output_grid_reset(final_modality):
+        elif self._needs_output_grid_reset(preprocessing_modality.name, final_modality):
             self._apply_output_grid_for_modality(transform_seq, final_modality_key)
 
         if transform_seq:
@@ -3154,6 +3177,7 @@ class ElastixReg(Workflow):
                         "registered": reg_edge["registered"],
                         "transform_tag": reg_edge["transform_tag"],
                         "quality": reg_edge.get("quality"),
+                        "target_pixel_cap_factor": reg_edge.get("target_pixel_cap_factor"),
                         "source_preprocessing": reg_edge["source_preprocessing"].to_dict()
                         if reg_edge["source_preprocessing"]
                         else None,

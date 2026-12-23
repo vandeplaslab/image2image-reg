@@ -8,13 +8,14 @@ import numpy as np
 import pytest
 import tifffile
 from click.testing import CliRunner
-from koyo.json import read_json_data
+from koyo.json import read_json_data, write_json_data
 
 from image2image_reg.cli import cli
 from image2image_reg.elastix.quality import is_better_quality, is_misaligned
 from image2image_reg.models import Preprocessing
 from image2image_reg.utils._test import get_test_file
 from image2image_reg.workflows.elastix import ElastixReg
+from image2image_reg.workflows.report import collect_quality, write_quality_report
 
 FAST = {"max_registration_pixels": 10_000}
 
@@ -197,6 +198,66 @@ def test_register_overwrite(tmp_path, images, monkeypatch):
     assert obj.is_registered
 
 
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.parametrize("max_registration_pixels", [None, 40_000])
+def test_resume_with_another_pixel_cap_keeps_the_output_grid(tmp_path, images, stored, max_registration_pixels):
+    obj = _chain(tmp_path, images)
+    obj.register(**FAST)
+    if not stored:
+        # projects saved by previous versions have it only for each image
+        path = obj.project_dir / obj.REGISTERED_CONFIG_NAME
+        config = read_json_data(path)
+        for edge in config["registration_graph_edges"]:
+            assert edge.pop("target_pixel_cap_factor") == 3
+        write_json_data(path, config)
+
+    loaded = ElastixReg.from_path(obj.project_dir)
+    loaded.add_modality("extra", images["ihc"], pixel_size=1.0, preprocessing=Preprocessing.basic())
+    loaded.add_registration_path("extra", "he", "rigid")
+    loaded.register(max_registration_pixels=max_registration_pixels)
+    # in the session, and once the project is loaded and saved again
+    reloaded = ElastixReg.from_path(obj.project_dir)
+    reloaded.save(registered=True)
+    for project in (loaded, reloaded, ElastixReg.from_path(obj.project_dir)):
+        for name in ("af", "ihc", "extra"):
+            _, transform, _ = project._prepare_transform(name)
+            assert (tuple(transform.output_size), tuple(transform.output_spacing)) == ((256, 256), (1.0, 1.0)), name
+
+
+def test_previews_of_previous_registration_are_deleted(tmp_path, images, monkeypatch):
+    obj = _chain(tmp_path, images)
+    obj.add_modality("extra", images["ihc"], pixel_size=1.0, preprocessing=Preprocessing.basic())
+    obj.add_registration_path("extra", "he", "rigid")
+    obj.register(**FAST)
+    obj.preview(zoom=True, zoom_rois=[(50, 50, 80, 80)])
+    names = {path.name.split("_")[1] for path in obj.zoom_dir.glob("*.png")}
+    assert names == {"af", "ihc", "extra"}
+
+    # `ihc` goes through `af`, whose registration changes; that of `ihc` then fails
+    obj = ElastixReg.from_path(obj.project_dir)
+    obj.update_registration_path("af", "he", ["rigid", "affine"])
+    obj.save()
+    obj = ElastixReg.from_path(obj.project_dir)
+    register_edge = ElastixReg._register_edge
+
+    def _fail(self, edge, **kwargs):
+        if edge["modalities"]["source"] == "ihc":
+            raise ValueError("broken")  # noqa: TRY003
+        register_edge(self, edge, **kwargs)
+
+    monkeypatch.setattr(ElastixReg, "_register_edge", _fail)
+    with pytest.raises(RuntimeError, match="broken"):
+        obj.register(**FAST)
+    assert {path.name.split("_")[1] for path in obj.zoom_dir.glob("*.png")} == {"extra"}
+    assert [path.name for path in obj.overlap_dir.glob("overlap_*_to_*.png")] == ["overlap_extra_to_he.png"]
+    statuses = {row["source"]: row["status"] for row in collect_quality([obj.project_dir])}
+    assert statuses == {"af": "pass", "ihc": "not registered", "extra": "pass"}
+    write_quality_report([obj.project_dir], tmp_path / "report.html")
+    page = (tmp_path / "report.html").read_text()
+    assert "Overlay of chain: extra to he" in page
+    assert "Overlay of chain: af to he" not in page
+
+
 def test_failed_overwrite_discards_the_previous_result(tmp_path, images, monkeypatch):
     obj = _chain(tmp_path, images)
     obj.register(**FAST)
@@ -239,19 +300,25 @@ def test_failed_registration_is_retried(tmp_path):
     assert config["registration_graph_edges"][0]["quality"]["status"] == "pass"
 
 
-def test_failed_retry_keeps_first_registration(tmp_path, monkeypatch):
-    obj = _ellipses(tmp_path)
+def test_failed_retry_keeps_first_registration(tmp_path, images, monkeypatch):
+    obj = _chain(tmp_path, images)
+    obj.remove_registration_path("ihc", "he", through="af")
     coregister = ElastixReg._coregister_images
+    starts = []
 
     def _fail_retry(self, *args, auto_initialize, **kwargs):
+        starts.append(auto_initialize)
         if auto_initialize:
             raise ValueError("broken")  # noqa: TRY003
         return coregister(self, *args, auto_initialize=auto_initialize, **kwargs)
 
     monkeypatch.setattr(ElastixReg, "_coregister_images", _fail_retry)
-    obj.register()
+    # images that are really misaligned can also make elastix fail, which leaves no first registration to keep
+    monkeypatch.setattr("image2image_reg.workflows.elastix.is_misaligned", lambda _quality: True)
+    obj.register(**FAST)
+    assert starts == [False, True]
     assert obj.is_registered
-    assert obj.registration_nodes[0]["quality"]["status"] == "fail"
+    assert _map(obj, "af") == pytest.approx((100, 106), abs=1.5)
 
 
 def test_elastix_error_is_retried(tmp_path, images, monkeypatch):
