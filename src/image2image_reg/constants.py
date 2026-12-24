@@ -26,6 +26,9 @@ DEFAULT_MINIMUM_PYRAMID_SIZE = 16
 # Increment when the output of background removal changes, so previously cached pre-processed images are not reused.
 BACKGROUND_SUBTRACT_VERSION = 2
 
+# Increment when the position of downsampled images changes, so previously cached ones are not reused.
+DOWNSAMPLE_VERSION = 2
+
 ELX_TO_ITK_INTERPOLATORS: dict[str, ty.Any] = {
     "FinalNearestNeighborInterpolator": sitk.sitkNearestNeighbor,
     "FinalLinearInterpolator": sitk.sitkLinear,

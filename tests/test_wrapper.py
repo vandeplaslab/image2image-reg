@@ -1,3 +1,4 @@
+import json
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -384,6 +385,169 @@ def test_mask_in_full_resolution_pixels_matches_downsampled_image(
     assert mask.shape == tissue.shape
     assert wrapper.image.GetSpacing()[0] > 1 or (downsample == 1 and max_registration_pixels is None)
     assert (tissue & mask).sum() / (tissue | mask).sum() > 0.95
+
+
+@pytest.mark.parametrize("cap", [{"max_registration_pixels": 2_500}, {"registration_pixel_size": 4.0}])
+@pytest.mark.parametrize(
+    "spatial",
+    [
+        {"flip": "h"},
+        {"flip": "v", "rotate_counter_clockwise": 90},
+        {"rotate_counter_clockwise": 90},
+        {"rotate_counter_clockwise": -30, "translate_x": 20, "translate_y": -10},
+        {"rotate_counter_clockwise": 90, "crop_bbox": (20, 30, 200, 150)},
+        {"rotate_counter_clockwise": 90, "downsample": 2},
+        {"flip": "h", "rotate_counter_clockwise": 30, "downsample": 3, "background_subtract": "sharp"},
+        {"affine": [[1.0, 0.1, 12.5], [-0.1, 1.0, -7.0], [0.0, 0.0, 1.0]], "flip": "h", "rotate_counter_clockwise": 45},
+    ],
+    ids=lambda spatial: "-".join(spatial),
+)
+def test_pixel_cap_does_not_move_the_frame(tmp_path, spatial: dict, cap: dict) -> None:
+    """The same position of the pre-processed image is the same position of the original, with or without a cap."""
+    import tifffile
+
+    from image2image_reg.elastix.transform_sequence import TransformSequence
+
+    path = tmp_path / "tissue.ome.tiff"
+    array = np.zeros((400, 600), dtype=np.uint8)
+    array[80:240, 120:360] = 200
+    with tifffile.TiffWriter(path) as tif:
+        tif.write(array, subifds=2, tile=(64, 64), metadata={"axes": "YX", "PhysicalSizeX": 0.5, "PhysicalSizeY": 0.5})
+        for factor in (2, 4):
+            tif.write(array[::factor, ::factor], subfiletype=1, tile=(64, 64))
+    modality = Modality(name="tissue", path=path, pixel_size=0.5, preprocessing=Preprocessing.fluorescence(**spatial))
+
+    points = []
+    for kwargs in ({"max_registration_pixels": None}, {"max_registration_pixels": None, **cap}):
+        wrapper = ImageWrapper(modality, quiet=True)
+        wrapper.preprocess(**kwargs)
+        transforms = wrapper.initial_transforms
+        composite = TransformSequence.from_list(transforms, list(range(len(transforms)))).composite_transform
+        points.append([composite.TransformPoint(xy) for xy in ((0.0, 0.0), (150.0, 0.0), (40.0, 90.0))])
+    assert wrapper.registration_pixel_cap_factor > 1
+    np.testing.assert_allclose(points[1], points[0], atol=1e-6)
+
+
+@pytest.mark.parametrize("background", ["none", "sharp"])
+@pytest.mark.parametrize(
+    "spatial", [{}, {"flip": "h"}, {"rotate_counter_clockwise": 30}], ids=["none", "flip", "rotate"]
+)
+def test_downsampling_does_not_move_the_image(tmp_path, spatial: dict, background: str) -> None:
+    """A downsampled image has the same origin and frame as the full-size image, also when read from the cache."""
+    import tifffile
+
+    from image2image_reg.elastix.transform_sequence import TransformSequence
+
+    array = np.zeros((202, 303), dtype=np.uint8)
+    array[40:120, 60:180] = 200
+    tifffile.imwrite(tmp_path / "tissue.tiff", array)
+    points = []
+    for downsample in (1, 4):
+        preprocessing = Preprocessing.fluorescence(
+            downsample=downsample,
+            background_subtract=background,
+            use_mask=True,
+            mask_bbox=(20, 20, 200, 150),
+            **spatial,
+        )
+        modality = Modality(name="tissue", path=tmp_path / "tissue.tiff", pixel_size=0.5, preprocessing=preprocessing)
+        wrapper = ImageWrapper(modality, quiet=True)
+        wrapper.preprocess(max_registration_pixels=None)
+        wrapper.save_cache(tmp_path)
+        cached = ImageWrapper(modality, quick=True, quiet=True)
+        assert cached.check_cache(tmp_path)
+        cached.load_cache(tmp_path)
+        for image in (wrapper.image, wrapper.mask, cached.image, cached.mask):
+            assert image.GetOrigin() == (0.0, 0.0)
+            assert image.GetSpacing() == (0.5 * downsample, 0.5 * downsample)
+        transforms = wrapper.initial_transforms
+        if transforms:
+            composite = TransformSequence.from_list(transforms, list(range(len(transforms)))).composite_transform
+            points.append([composite.TransformPoint(xy) for xy in ((0.0, 0.0), (150.0, 0.0), (40.0, 90.0))])
+    if spatial:
+        np.testing.assert_allclose(points[1], points[0], atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("spatial", "kept"),
+    [({"downsample": 4}, False), ({"downsample": 4, "rotate_counter_clockwise": 90}, True), ({}, True)],
+    ids=["downsampled", "downsampled-rotated", "full-size"],
+)
+@pytest.mark.parametrize("has_source", [True, False])
+def test_cache_that_lost_the_offset_is_not_reused(tmp_path, spatial: dict, kept: bool, has_source: bool) -> None:
+    """Earlier caches of downsampled images are made again, unless an existing registration may end in their frame."""
+    import tifffile
+
+    tifffile.imwrite(tmp_path / "tissue.tiff", np.full((64, 64), 100, dtype=np.uint8))
+    modality = Modality(
+        name="tissue",
+        path=tmp_path / "tissue.tiff",
+        pixel_size=1.0,
+        preprocessing=Preprocessing.basic(**spatial),
+    )
+    wrapper = ImageWrapper(modality, quiet=True)
+    wrapper.preprocess()
+    wrapper.save_cache(tmp_path)
+    assert wrapper.check_cache(tmp_path)
+    # as written before the offset was fixed
+    (source,) = tmp_path.glob("*_source.json")
+    if has_source:
+        source.write_text(json.dumps({"file": "tissue.tiff", "pixel_size": 1.0}))
+    else:
+        source.unlink()
+    assert wrapper.check_cache(tmp_path) is kept
+    # without such a registration only the caches that were never affected are reused
+    assert wrapper.check_cache(tmp_path, keep_outdated=False) is ("downsample" not in spatial)
+
+
+@pytest.mark.parametrize("size", [600, 602, 604, 607])
+@pytest.mark.parametrize(("downsample", "cap"), [(1, 22_500), (4, None), (4, 22_500)], ids=["cap", "ds", "ds-cap"])
+@pytest.mark.parametrize(
+    "spatial",
+    [
+        {"flip": "h"},
+        {"flip": "v"},
+        {"rotate_counter_clockwise": 90},
+        {"rotate_counter_clockwise": 20, "translate_x": 15},
+        {"affine": [[1.0, 0.1, 12.5], [-0.1, 1.0, -7.0], [0.0, 0.0, 1.0]], "flip": "h"},
+    ],
+    ids=lambda spatial: "-".join(spatial),
+)
+def test_preprocessed_image_matches_its_transforms(
+    tmp_path, spatial: dict, downsample: int, cap: int | None, size: int
+) -> None:
+    """The pre-processed image shows what its initial transforms say, without a systematic shift."""
+    import tifffile
+
+    from image2image_reg.elastix.transform_sequence import TransformSequence
+
+    y, x = np.mgrid[:size, :size]
+    # smooth, and dark towards the edges
+    array = np.exp(-((x - 280) ** 2 + (y - 310) ** 2) / (2 * 90**2)) * (150 + 90 * np.sin(x / 40) * np.cos(y / 50))
+    tifffile.imwrite(tmp_path / "tissue.tiff", array.astype(np.uint8))
+    modality = Modality(
+        name="tissue",
+        path=tmp_path / "tissue.tiff",
+        pixel_size=1.0,
+        preprocessing=Preprocessing.basic(downsample=downsample, **spatial),
+    )
+    wrapper = ImageWrapper(modality, quiet=True)
+    wrapper.preprocess(max_registration_pixels=cap)
+    transforms = wrapper.initial_transforms
+    composite = TransformSequence.from_list(transforms, list(range(len(transforms)))).composite_transform
+    full = sitk.GetImageFromArray(array.astype(np.float32))
+
+    def _expected(shift: tuple[float, float]) -> np.ndarray:
+        grid = sitk.Image(wrapper.image)
+        grid.SetOrigin(shift)
+        return sitk.GetArrayFromImage(sitk.Resample(full, grid, composite, sitk.sitkLinear, 0.0))
+
+    # least-squares shift between the image and the expected one
+    gradients = [(_expected(tuple(step)) - _expected(tuple(-step))) / 2 for step in np.eye(2)]
+    difference = sitk.GetArrayFromImage(wrapper.image).astype(np.float32) - _expected((0.0, 0.0))
+    design = np.stack([*gradients, np.ones_like(difference)], axis=-1).reshape(-1, 3)
+    shift = np.linalg.lstsq(design, difference.ravel(), rcond=None)[0][:2]
+    assert np.abs(shift).max() < 0.5
 
 
 @pytest.mark.parametrize("kind", ["bbox", "polygon"])

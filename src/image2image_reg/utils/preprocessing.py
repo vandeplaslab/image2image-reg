@@ -14,6 +14,7 @@ from koyo.timer import MeasureTimer
 from loguru import logger
 
 from image2image_reg.elastix.transform_utils import (
+    ImageGrid,
     affine_to_itk_affine,
     generate_affine_flip_transform,
     generate_rigid_original_transform,
@@ -669,12 +670,15 @@ def compute_mask_to_bbox(mask: sitk.Image, mask_padding: int = 100) -> BoundingB
 def downsample_image(
     image: sitk.Image, mask: sitk.Image | None, pixel_size: float, factor: int
 ) -> tuple[sitk.Image, sitk.Image | None, float]:
-    """Downsample image (and mask) by an integer factor, returning them with the new pixel size."""
+    """Downsample image (and mask) by an integer factor, returning them with the new pixel size.
+
+    Every `factor`-th pixel is kept, starting with the first one, so that the origin of the image does not move.
+    """
     image.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
-    image = sitk.Shrink(image, (factor, factor))  # type: ignore[no-untyped-call]
+    image = image[::factor, ::factor]
     if mask is not None:
         mask.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
-        mask = sitk.Shrink(mask, (factor, factor))  # type: ignore[no-untyped-call]
+        mask = mask[::factor, ::factor]
     return image, mask, image.GetSpacing()[0]  # type: ignore[no-untyped-call]
 
 
@@ -687,12 +691,17 @@ def preprocess_spatial(
     transform_mask: bool = True,
     spatial: bool = True,
     original_size: tuple[int, int] | None = None,
+    full_grid: ImageGrid | None = None,
 ) -> tuple[sitk.Image, sitk.Image | None, list[dict], tuple]:
     """
     Spatial preprocessing of the reg_image.
 
     If `original_size` is given, the image (and mask) were already downsampled by the caller and `pixel_size` is the
     downsampled pixel size, so downsampling is skipped.
+
+    `full_grid` is the grid of the full-size image when `image` was reduced for the registration only (before any
+    downsampling). Flips and rotations are made around the centre of the full-size image, so that the frame of the
+    pre-processed image is the same for every pixel cap and downsampling factor.
 
     Returns
     -------
@@ -710,6 +719,10 @@ def preprocess_spatial(
     transforms: list[dict] = []
     already_downsampled = original_size is not None
     original_size = original_size or image.GetSize()  # type: ignore[no-untyped-call]
+    if full_grid is None:
+        full_grid = ImageGrid(
+            original_size[:2], pixel_size / preprocessing.downsample if already_downsampled else pixel_size
+        )
 
     with MeasureTimer() as timer:
         if preprocessing.downsample > 1 and spatial and not already_downsampled:
@@ -722,6 +735,8 @@ def preprocess_spatial(
         if preprocessing.affine is not None and spatial:
             affine_tform = preprocessing.affine
             if isinstance(affine_tform, np.ndarray):
+                size = affine_to_itk_affine(affine_tform, full_grid.size, full_grid.spacing, True)["Size"]
+                full_grid = full_grid._replace(size=(int(size[0]), int(size[1])))
                 affine_tform = affine_to_itk_affine(  # type: ignore[assignment]
                     affine_tform,
                     original_size,
@@ -730,7 +745,7 @@ def preprocess_spatial(
                 )
             transforms.append(affine_tform)  # type: ignore[arg-type]
             composite_transform, _, final_tform = prepare_wsireg_transform_data({"initial": [affine_tform]})
-            image = transform_plane(image, final_tform, composite_transform)
+            image = transform_plane(image, final_tform, composite_transform, linear=True)
 
             if mask is not None and transform_mask:
                 mask.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
@@ -739,10 +754,10 @@ def preprocess_spatial(
 
         # flip image
         if preprocessing.flip and spatial:
-            flip_tform = generate_affine_flip_transform(image, pixel_size, preprocessing.flip.value)
+            flip_tform = generate_affine_flip_transform(image, pixel_size, preprocessing.flip.value, full_grid)
             transforms.append(flip_tform)
             composite_transform, _, final_tform = prepare_wsireg_transform_data({"initial": [flip_tform]})
-            image = transform_plane(image, final_tform, composite_transform)
+            image = transform_plane(image, final_tform, composite_transform, linear=True)
 
             if mask is not None and transform_mask:
                 mask.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
@@ -754,10 +769,12 @@ def preprocess_spatial(
 
         # rotate counter-clockwise
         if float(preprocessing.rotate_counter_clockwise) != 0.0 and spatial:
-            rot_tform = generate_rigid_rotation_transform(image, pixel_size, preprocessing.rotate_counter_clockwise)
+            rot_tform = generate_rigid_rotation_transform(
+                image, pixel_size, preprocessing.rotate_counter_clockwise, full_grid
+            )
             transforms.append(rot_tform)
             composite_transform, _, final_tform = prepare_wsireg_transform_data({"initial": [rot_tform]})
-            image = transform_plane(image, final_tform, composite_transform)
+            image = transform_plane(image, final_tform, composite_transform, linear=True)
 
             if mask is not None and transform_mask:
                 mask.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
@@ -777,7 +794,7 @@ def preprocess_spatial(
             )
             transforms.append(translation_transform)
             composite_transform, _, final_tform = prepare_wsireg_transform_data({"initial": [translation_transform]})
-            image = transform_plane(image, final_tform, composite_transform)
+            image = transform_plane(image, final_tform, composite_transform, linear=True)
 
             if mask is not None and transform_mask:
                 mask.SetSpacing((pixel_size, pixel_size))  # type: ignore[no-untyped-call]
@@ -803,7 +820,7 @@ def preprocess_spatial(
             composite_transform, _, final_tform = prepare_wsireg_transform_data(
                 {"initial": [translation_transform]},
             )
-            image = transform_plane(image, final_tform, composite_transform)
+            image = transform_plane(image, final_tform, composite_transform, linear=True)
             original_size_transform = generate_rigid_original_transform(
                 original_size,
                 deepcopy(translation_transform),
@@ -884,10 +901,12 @@ def preprocess(
     transform_mask: bool = True,
     check: bool = False,
     spatial: bool = True,
+    full_grid: ImageGrid | None = None,
 ) -> tuple[sitk.Image, sitk.Image, list, list]:
     """Run full intensity and spatial preprocessing.
 
-    The `preprocessing` object is copied so the caller's instance is never modified.
+    The `preprocessing` object is copied so the caller's instance is never modified. `full_grid` is the grid of the
+    full-size image when `image` was reduced for the registration, see `preprocess_spatial`.
     """
     preprocessing = preprocessing.model_copy(deep=True)
     # force invert intensity for dark images
@@ -920,6 +939,7 @@ def preprocess(
         transform_mask=transform_mask,
         spatial=spatial,
         original_size=original_size,
+        full_grid=full_grid,
     )
     # ensure that intensity-based pre-processing resulted in a single-channel image
     if image.GetDepth() >= 1:  # type: ignore[no-untyped-call]

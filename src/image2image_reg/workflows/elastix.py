@@ -821,10 +821,13 @@ class ElastixReg(Workflow):
                     self.transformations = transformations
                 else:
                     self.transformations = self._collate_transformations()
-                self.preprocessed_cache["registration_pixel_cap_factors"] = registered_config.get(
-                    "registration_pixel_cap_factors",
-                    {},
-                ) or {}
+                self.preprocessed_cache["registration_pixel_cap_factors"] = (
+                    registered_config.get(
+                        "registration_pixel_cap_factors",
+                        {},
+                    )
+                    or {}
+                )
                 self.preprocessed_cache["registration_cache_extras"] = (
                     registered_config.get("registration_cache_extras") or {}
                 )
@@ -1280,13 +1283,16 @@ class ElastixReg(Workflow):
         quick: bool = False,
         max_registration_pixels: int | None = DEFAULT_MAX_REGISTRATION_PIXELS,
         registration_pixel_size: float | None = None,
+        keep_outdated: bool = True,
     ) -> ImageWrapper:
-        """Pre-process images."""
+        """Pre-process images. `keep_outdated` is that of `ImageWrapper.check_cache`."""
         from image2image_reg.wrapper import ImageWrapper, registration_cache_extra
 
         wrapper = ImageWrapper(modality, preprocessing, quick=True)
         cache_extra = registration_cache_extra(max_registration_pixels, registration_pixel_size)
-        cached = wrapper.check_cache(self.cache_dir, self.cache_images, extra=cache_extra) if not overwrite else False
+        cached = not overwrite and wrapper.check_cache(
+            self.cache_dir, self.cache_images, extra=cache_extra, keep_outdated=keep_outdated
+        )
         if not cached:
             logger.trace(f"'{modality.name}' is not cached - pre-processing...")
             wrapper.preprocess(
@@ -1477,6 +1483,10 @@ class ElastixReg(Workflow):
             logger.warning(f"Removed registration path from {source}.")
         self._create_transformation_paths(self.registration_paths)
 
+    def _has_registrations(self) -> bool:
+        """Return whether any pair of images is registered, so that its transforms depend on the cached images."""
+        return any(edge["registered"] for edge in self.registration_nodes)
+
     def preprocess(
         self,
         n_parallel: int = 1,
@@ -1488,6 +1498,7 @@ class ElastixReg(Workflow):
         """Pre-process all images."""
         # one at a time: on images of up to 24000x24000 pixels, starting worker processes took longer than they saved
         self.set_logger()
+        keep_outdated = self._has_registrations()
 
         with MeasureTimer() as timer:
             for modality in tqdm(self.modalities.values(), desc="Pre-processing images"):
@@ -1503,6 +1514,7 @@ class ElastixReg(Workflow):
                     quick=quick,
                     max_registration_pixels=max_registration_pixels,
                     registration_pixel_size=registration_pixel_size,
+                    keep_outdated=keep_outdated,
                 )
         logger.info(f"Pre-processing of all images took {timer(since_last=True)}.")
 
@@ -1597,6 +1609,7 @@ class ElastixReg(Workflow):
             raise ValueError("Cannot register the project:\n" + "\n".join(errors))
 
         self.save(registered=False)
+        keep_outdated = self._has_registrations()
         # without a cache the images would only be pre-processed twice
         if preprocess_first and self.cache_images:
             try:
@@ -1638,6 +1651,7 @@ class ElastixReg(Workflow):
                     nonlinear_pixel_size=nonlinear_pixel_size,
                     registration_pixel_size=registration_pixel_size,
                     retry=retry,
+                    keep_outdated=keep_outdated,
                 )
             except Exception as exc:  # noqa: BLE001 - reported once the other registrations are finished
                 logger.exception(f"Registration of {source} to {target} failed.")
@@ -1689,6 +1703,7 @@ class ElastixReg(Workflow):
         auto_initialize: bool,
         auto_mask: bool,
         retry: bool,
+        keep_outdated: bool,
         **kwargs: ty.Any,
     ) -> None:
         """Pre-process and register one pair of images and store the result in `edge`, see `register`."""
@@ -1706,12 +1721,14 @@ class ElastixReg(Workflow):
                 deferred or source_preprocessing,
                 max_registration_pixels=max_registration_pixels,
                 registration_pixel_size=registration_pixel_size,
+                keep_outdated=keep_outdated,
             )
             target_wrapper = self._preprocess_image(
                 deepcopy(self.modalities[target]),
                 edge["target_preprocessing"],
                 max_registration_pixels=max_registration_pixels,
                 registration_pixel_size=registration_pixel_size,
+                keep_outdated=keep_outdated,
             )
             return source_wrapper, target_wrapper
 

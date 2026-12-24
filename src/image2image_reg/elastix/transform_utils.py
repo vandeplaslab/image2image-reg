@@ -390,12 +390,25 @@ def compute_rotation_bounds(shape: tuple[int, int], angle_deg: float = 0) -> tup
     return bound_w, bound_h
 
 
+class ImageGrid(ty.NamedTuple):
+    """Size (width, height) and spacing of an image, for when its pixels are not available."""
+
+    size: tuple[int, int]
+    spacing: float
+
+    def center(self, size: tuple[float, float] | None = None) -> tuple[float, float]:
+        """Return the physical position of the centre of the grid, or of one of another size with its spacing."""
+        width, height = size or self.size
+        return (width - 1) / 2 * self.spacing, (height - 1) / 2 * self.spacing
+
+
 @contextmanager
 def _spaced_bounds(
     image: sitk.Image,
     spacing: float,
     base_transform: dict,
     angle_deg: float = 0,
+    full_grid: ImageGrid | None = None,
 ) -> ty.Iterator[tuple[dict, float, float, tuple[float, float]]]:
     """Shared setup of the transform generators.
 
@@ -413,22 +426,26 @@ def _spaced_bounds(
         Elastix transform template, e.g. `BASE_RIGID_TRANSFORM`.
     angle_deg : float
         Rotation angle in degrees used to compute the bounds.
+    full_grid : ImageGrid, optional
+        Grid of the full-size image, when `image` is a reduced version of it. The bounds are those of this grid, so that
+        the transform does not depend on the reduction.
     """
     tform = deepcopy(base_transform)
     tform["Spacing"] = [str(spacing), str(spacing)]
     original_spacing = image.GetSpacing()
     image.SetSpacing((spacing, spacing))  # type: ignore[no-untyped-call]
     try:
-        bound_w, bound_h = compute_rotation_bounds_for_image(image, angle_deg=angle_deg)
-        center_phy = image.TransformContinuousIndexToPhysicalPoint(
-            ((bound_w - 1) / 2, (bound_h - 1) / 2),
-        )  # type: ignore[no-untyped-call]
-        yield tform, bound_w, bound_h, center_phy
+        grid = full_grid or ImageGrid(image.GetSize()[:2], spacing)  # type: ignore[no-untyped-call]
+        bounds = compute_rotation_bounds(grid.size[::-1], angle_deg=angle_deg)
+        scale = grid.spacing / spacing
+        yield tform, bounds[0] * scale, bounds[1] * scale, grid.center(bounds)
     finally:
         image.SetSpacing(original_spacing)  # type: ignore[no-untyped-call]
 
 
-def generate_rigid_rotation_transform(image: sitk.Image, spacing: float, angle_deg: float) -> dict:
+def generate_rigid_rotation_transform(
+    image: sitk.Image, spacing: float, angle_deg: float, full_grid: ImageGrid | None = None
+) -> dict:
     """Generate a SimpleElastix transformation parameter Map to rotate image by angle.
 
     Parameters
@@ -439,16 +456,22 @@ def generate_rigid_rotation_transform(image: sitk.Image, spacing: float, angle_d
         Physical spacing of the SimpleITK image
     angle_deg : float
         angle of rotation in degrees, rotates counter-clockwise if positive.
+    full_grid : ImageGrid, optional
+        Grid of the full-size image, when `image` is a reduced version of it, see `_spaced_bounds`.
 
     Returns
     -------
     SimpleITK.ParameterMap of rotation transformation (EulerTransform)
     """
-    with _spaced_bounds(image, spacing, BASE_RIGID_TRANSFORM, angle_deg) as (tform, bound_w_px, bound_h_px, rot_phy):
+    with _spaced_bounds(image, spacing, BASE_RIGID_TRANSFORM, angle_deg, full_grid) as (
+        tform,
+        bound_w_px,
+        bound_h_px,
+        rot_phy,
+    ):
         rot_x_phy, rot_y_phy = rot_phy
-        size = image.GetSize()
-        c_x, c_y = (size[0] - 1) / 2, (size[1] - 1) / 2  # type: ignore[no-untyped-call]
-        c_x_phy, c_y_phy = image.TransformContinuousIndexToPhysicalPoint((c_x, c_y))  # type: ignore[no-untyped-call]
+        grid = full_grid or ImageGrid(image.GetSize()[:2], spacing)  # type: ignore[no-untyped-call]
+        c_x_phy, c_y_phy = grid.center()
         translation_x_phy = rot_x_phy - c_x_phy
         translation_y_phy = rot_y_phy - c_y_phy
 
@@ -647,7 +670,9 @@ def generate_rigid_original_transform(original_size: tuple[int, int], crop_trans
     return crop_transform
 
 
-def generate_affine_flip_transform(image: sitk.Image, spacing: float, flip: str = "h") -> dict:
+def generate_affine_flip_transform(
+    image: sitk.Image, spacing: float, flip: str = "h", full_grid: ImageGrid | None = None
+) -> dict:
     """Generate a SimpleElastix transformation parameter Map to horizontally or vertically flip image.
 
     Parameters
@@ -658,6 +683,8 @@ def generate_affine_flip_transform(image: sitk.Image, spacing: float, flip: str 
         Physical spacing of the SimpleITK image
     flip : str
         "h" or "v" for horizontal or vertical flipping, respectively
+    full_grid : ImageGrid, optional
+        Grid of the full-size image, when `image` is a reduced version of it, see `_spaced_bounds`.
 
     Returns
     -------
@@ -666,9 +693,9 @@ def generate_affine_flip_transform(image: sitk.Image, spacing: float, flip: str 
     """
     if flip not in ("h", "v"):
         raise ValueError(f"Invalid flip value: {flip!r} - use 'h' or 'v'.")
-    with _spaced_bounds(image, spacing, BASE_AFFINE_TRANSFORM) as (tform, bound_w, bound_h, rot_phy):
+    with _spaced_bounds(image, spacing, BASE_AFFINE_TRANSFORM, full_grid=full_grid) as (tform, _, _, rot_phy):
         rot_x_phy, rot_y_phy = rot_phy
-        tform["Size"] = [str(int(bound_w)), str(int(bound_h))]
+        tform["Size"] = [str(i) for i in image.GetSize()[:2]]  # type: ignore[no-untyped-call]
 
         tform["CenterOfRotationPoint"] = [str(rot_x_phy), str(rot_y_phy)]
         if flip == "h":
@@ -751,16 +778,26 @@ def wsireg_transforms_to_resampler(final_tform: Transform) -> sitk.ResampleImage
     return build_resampler(final_tform)
 
 
-def sitk_transform_image(image: sitk.Image, final_tform: Transform, composite_transform: Transform) -> sitk.Image:
-    """Transform image."""
+def sitk_transform_image(
+    image: sitk.Image, final_tform: Transform, composite_transform: Transform, linear: bool = False
+) -> sitk.Image:
+    """Transform image, see `transform_plane`."""
     resampler = wsireg_transforms_to_resampler(final_tform)
     resampler.SetTransform(composite_transform)
+    if linear:
+        resampler.SetInterpolator(sitk.sitkLinear)
     return resampler.Execute(image)
 
 
-def transform_plane(image: sitk.Image, final_transform: Transform, composite_transform: Transform) -> sitk.Image:
-    """Transform image."""
-    return sitk_transform_image(image, final_transform, composite_transform)
+def transform_plane(
+    image: sitk.Image, final_transform: Transform, composite_transform: Transform, linear: bool = False
+) -> sitk.Image:
+    """Transform image.
+
+    With `linear`, pixels are interpolated linearly instead of as set in the transform (nearest neighbour by default).
+    Nearest neighbour can shift a flipped or rotated image by up to half a pixel, as it always rounds the same way.
+    """
+    return sitk_transform_image(image, final_transform, composite_transform, linear)
 
 
 def affine_to_euler2d(affine_matrix: np.ndarray, center=(0.0, 0.0)) -> sitk.Euler2DTransform:
