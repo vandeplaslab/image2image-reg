@@ -56,6 +56,7 @@ class Workflow:
     LEGACY_EXTENSIONS: tuple[str, ...] = ()
 
     log_file: Path | None = None
+    _log_sink: int | None = None
     _name: str | None = None
 
     def __init__(
@@ -387,7 +388,7 @@ class Workflow:
             ts = time.strftime("%Y%m%d-%H%M%S")
             self.log_file = self.log_dir / f"{str(n).zfill(3)}_{ts}_log.txt"
             _, level, enqueue, _ = get_loguru_env()
-            set_loguru_log(
+            self._log_sink = set_loguru_log(
                 self.log_file,
                 level=level,
                 enqueue=enqueue,
