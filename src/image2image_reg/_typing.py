@@ -43,6 +43,8 @@ class RegistrationNode(ty.TypedDict):
     landmark_weight: float
     # measured after the registration, see `elastix.quality.registration_quality`
     quality: ty.NotRequired[RegistrationQuality | None]
+    # pixel size of the target image that was registered, relative to its native one
+    target_pixel_cap_factor: ty.NotRequired[float | None]
 
 
 class SerializedRegistrationNode(ty.TypedDict):
@@ -68,6 +70,7 @@ class SerializedRegisteredRegistrationNode(ty.TypedDict):
     source_preprocessing: Preprocessing | None
     target_preprocessing: Preprocessing | None
     quality: ty.NotRequired[RegistrationQuality | None]
+    target_pixel_cap_factor: ty.NotRequired[float | None]
 
 
 class AttachedShapeOrPointDict(ty.TypedDict):

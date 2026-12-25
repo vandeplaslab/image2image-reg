@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import SimpleITK as sitk
 
-from image2image_reg.elastix.tiles import resample_region
+from image2image_reg.elastix.tiles import _coarse_warp, resample_region
 
 
 class Reader:
@@ -77,3 +77,39 @@ def test_outside_source_does_not_read() -> None:
     )
     assert not reader.reads
     assert not result.any()
+
+
+def _positions(transform: sitk.Transform, region: tuple[int, int, int, int], spacing: float) -> np.ndarray:
+    """Return where the pixels of a region map to."""
+    y, x, h, w = region
+    origin = (x * spacing, y * spacing)
+    field = sitk.TransformToDisplacementField(transform, sitk.sitkVectorFloat64, [w, h], origin, (spacing, spacing))
+    return sitk.GetArrayFromImage(field)
+
+
+@pytest.mark.parametrize(("control_points", "amplitude"), [(4, 20.0), (10, 6.0), (20, 3.0)])
+def test_coarse_warp_is_accurate(control_points: int, amplitude: float) -> None:
+    """A warp interpolated from a grid of nodes is accurate to 0.015 source pixels, or not used, also at its edge."""
+    spacing, source_spacing = 0.9, 0.7
+    transform = sitk.BSplineTransformInitializer(sitk.Image([1000, 900], sitk.sitkFloat64), [control_points] * 2)
+    n = len(transform.GetParameters())
+    transform.SetParameters(np.random.default_rng(3).normal(0, amplitude, n).tolist())
+
+    used = []
+    # the last blocks reach past the edge of the B-spline, where its displacement jumps to zero
+    for y in range(0, 1100, 157):
+        for x in range(0, 1200, 171):
+            region = (y, x, 157, 171)
+            warp = _coarse_warp(transform, (0.0, 0.0), (spacing, spacing), region, (source_spacing, source_spacing))
+            used.append(warp is not None)
+            if warp is None:
+                continue
+            expected, actual = _positions(transform, region, spacing), _positions(warp[0], region, spacing)
+            assert np.abs(actual - expected).max() / source_spacing < 0.015
+            # the reported positions enclose those of every pixel
+            actual[..., 0] += (x + np.arange(171)) * spacing
+            actual[..., 1] += (y + np.arange(157))[:, None] * spacing
+            assert (warp[1].min(axis=(0, 1)) <= actual.min(axis=(0, 1)) + 1e-9).all()
+            assert (warp[1].max(axis=(0, 1)) >= actual.max(axis=(0, 1)) - 1e-9).all()
+    assert any(used)
+    assert not all(used)

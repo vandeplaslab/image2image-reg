@@ -212,7 +212,7 @@ def test_quality_is_stored_with_the_registration(tmp_path, pre_aligned, status):
     obj.add_modality("source", get_test_file("ellipse_moving.tiff"), preprocessing=source_preprocessing)
     obj.add_modality("target", get_test_file("ellipse_target.tiff"), preprocessing=Preprocessing.basic())
     obj.add_registration_path("source", "target", transform=["rigid"])
-    obj.register()
+    obj.register(retry=False)
 
     quality = obj.registration_nodes[0]["quality"]
     assert quality is not None

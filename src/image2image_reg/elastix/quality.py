@@ -142,6 +142,33 @@ def registration_quality(
     return {"status": status, "reasons": reasons, **measures}  # type: ignore[typeddict-item]
 
 
+def is_misaligned(quality: RegistrationQuality | None) -> bool:
+    """Return whether a registration likely failed: it is graded so, or the similarity does not peak at its position.
+
+    The second is only a warning, as it also happens for images with little in common, but it is the measure that
+    catches tissue registered upside down or mirrored when its outline still overlaps.
+    """
+    if quality is None:
+        return False
+    peak = quality.get("nmi_peak")
+    return quality["status"] == "fail" or (peak is not None and peak < NMI_PEAK_WARN)
+
+
+def is_better_quality(quality: RegistrationQuality | None, other: RegistrationQuality | None) -> bool:
+    """Return whether a registration is better than another one of the same images.
+
+    A better grade wins; for the same grade, the higher image similarity.
+    """
+    if quality is None or other is None:
+        return quality is not None
+
+    def _rank(value: RegistrationQuality) -> tuple[int, float]:
+        nmi = value["nmi"]
+        return -ty.get_args(QualityStatus).index(value["status"]), nmi if nmi is not None else -math.inf
+
+    return _rank(quality) > _rank(other)
+
+
 def format_quality(quality: RegistrationQuality) -> str:
     """Return a one-line summary of the quality of a registration."""
 

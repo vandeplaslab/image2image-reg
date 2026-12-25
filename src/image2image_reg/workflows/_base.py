@@ -521,8 +521,9 @@ class Workflow:
         export: Export | dict[str, ty.Any] | None = None,
         method: str | None = None,
         overwrite: bool = False,
+        pixel_size: float | None = None,
     ) -> Modality:
-        """Add modality."""
+        """Add modality, reading its pixel size (unless given) and channels from the image."""
         from image2image_io.readers import get_simple_reader, is_supported
 
         path = Path(path)
@@ -545,7 +546,7 @@ class Workflow:
         return self.add_modality(
             name,
             path,
-            pixel_size=reader.resolution or 1.0,
+            pixel_size=pixel_size or reader.resolution or 1.0,
             channel_names=reader.channel_names,
             preprocessing=preprocessing,
             export=export,

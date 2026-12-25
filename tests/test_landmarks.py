@@ -263,7 +263,7 @@ def test_edited_landmarks_invalidate_saved_registration_chain(
     obj.add_registration_path("independent", "target", params)
     points = TARGET_POINTS / SPACING
     obj.add_registration_path("through", "target", params)
-    obj.register(preprocess_first=False)
+    obj.register(preprocess_first=False, retry=False)
 
     def mapped(project: ElastixReg) -> tuple[float, float]:
         return project.get_resampling_transform("source").TransformPoint((200.0, 200.0))
@@ -277,7 +277,7 @@ def test_edited_landmarks_invalidate_saved_registration_chain(
     reloaded = ElastixReg.from_path(obj.project_dir)
     assert reloaded.registration_pending
     assert set(reloaded.transformations) == {"independent"}
-    reloaded.register(preprocess_first=False)
+    reloaded.register(preprocess_first=False, retry=False)
     assert mapped(reloaded) == pytest.approx((before[0] + 8, before[1] - 6))
     assert mapped(ElastixReg.from_path(obj.project_dir)) == pytest.approx(mapped(reloaded))
 

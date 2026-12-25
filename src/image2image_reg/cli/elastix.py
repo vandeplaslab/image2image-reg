@@ -9,13 +9,14 @@ from pathlib import Path
 
 import click
 from click_groups import GroupedGroup
-from koyo.click import Parameter, cli_parse_paths_sort, exit_with_error, info_msg, print_parameters, warning_msg
+from koyo.click import Parameter, exit_with_error, info_msg, print_parameters, warning_msg
 from koyo.timer import MeasureTimer
 from koyo.typing import PathLike
 from loguru import logger
 
 from image2image_reg.cli._common import (
     ALLOW_EXTRA_ARGS,
+    add_pixel_size_,
     arg_split_bbox,
     as_uint8_,
     attach_image_,
@@ -24,11 +25,13 @@ from image2image_reg.cli._common import (
     attach_to_,
     auto_,
     cache_,
+    cli_parse_paths_in_order,
     clip_,
     files_,
     fmt_,
     get_preprocessing,
     has_i2i,
+    has_light_background,
     image_,
     merge_,
     merge_modality_,
@@ -129,6 +132,32 @@ zoom_ = click.option(
 
 
 # noinspection PyUnusedLocal
+def arg_split_patterns(ctx: click.Context, param: click.Parameter, value: ty.Sequence[str]) -> dict[str, str]:
+    """Parse repeated 'name=pattern' values."""
+    patterns = {}
+    for item in value:
+        name, _, pattern = item.partition("=")
+        if not name or not pattern:
+            raise click.BadParameter(f"'{item}' must be '<name>=<pattern>'.", ctx=ctx, param=param)
+        patterns[name] = pattern
+    return patterns
+
+
+def arg_split_pixel_sizes(ctx: click.Context, param: click.Parameter, value: ty.Sequence[str]) -> dict[str, float]:
+    """Parse repeated 'name=pixel size' values."""
+    pixel_sizes = {}
+    for item in value:
+        name, _, size = item.partition("=")
+        try:
+            pixel_sizes[name] = float(size)
+        except ValueError:
+            pixel_sizes[name] = 0.0
+        if not name or not 0 < pixel_sizes[name] < float("inf"):
+            raise click.BadParameter(f"'{item}' must be '<name>=<pixel size in um>'.", ctx=ctx, param=param)
+    return pixel_sizes
+
+
+# noinspection PyUnusedLocal
 def arg_split_zoom_rois(
     ctx: click.Context, param: click.Parameter, value: ty.Sequence[str] | None
 ) -> list[tuple[float, float, float, float]] | None:
@@ -154,6 +183,7 @@ def elastix() -> None:
     """Elastix whole-slide image registration."""
 
 
+@overwrite_
 @merge_
 @cache_
 @click.option(
@@ -167,12 +197,13 @@ def elastix() -> None:
 )
 @output_dir_
 @elastix.command("new", help_group="Project")
-def new_cmd(output_dir: str, name: str, cache: bool, merge: bool) -> None:
+def new_cmd(output_dir: str, name: str, cache: bool, merge: bool, overwrite: bool) -> None:
     """Create a project in an .elastix directory by default.
 
-    To create a legacy project directory, end the name in .wsireg.
+    To create a legacy project directory, end the name in .wsireg. An existing project is only replaced by an empty
+    one when --overwrite is set.
     """
-    new_runner(output_dir, name, cache, merge)
+    new_runner(output_dir, name, cache, merge, overwrite=overwrite)
 
 
 def new_runner(
@@ -189,6 +220,7 @@ def new_runner(
     feature_detector: str = "sensitive_vgg",
     feature_matcher: str = "RANSAC",
     non_rigid_method: str = "deepflow",
+    overwrite: bool = False,
 ) -> None:
     """Create a new project."""
     from image2image_reg.workflows import ElastixReg, ValisReg
@@ -198,6 +230,7 @@ def new_runner(
         Parameter("Name", "-n/--name", name),
         Parameter("Cache", "--cache/--no_cache", cache),
         Parameter("Merge", "--merge/--no_merge", merge),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
     if not valis:
         obj = ElastixReg(name=name, output_dir=output_dir, cache=cache, merge=merge)
@@ -215,7 +248,103 @@ def new_runner(
             feature_matcher=feature_matcher,
             non_rigid_method=non_rigid_method,
         )
+    if (obj.project_dir / obj.CONFIG_NAME).exists():
+        if not overwrite:
+            raise click.ClickException(
+                f"Project '{obj.project_dir}' already exists. Use --overwrite to replace it with an empty project.",
+            )
+        # results of the previous project must not be taken for those of the new one
+        if obj.REGISTERED_CONFIG_NAME:
+            (obj.project_dir / obj.REGISTERED_CONFIG_NAME).unlink(missing_ok=True)
     obj.save()
+
+
+@overwrite_
+@click.option(
+    "-s",
+    "--pixel_size",
+    "pixel_sizes",
+    help="Pixel size (in um) of an image as '<name in the template>=<pixel size>', e.g. -s HE=1, used for every sample."
+    " By default, it is read from the image, or taken from the template when it is 1 um or not stored.",
+    type=click.STRING,
+    callback=arg_split_pixel_sizes,
+    multiple=True,
+)
+@click.option(
+    "-f",
+    "--file",
+    "patterns",
+    help="Filename pattern of an image as '<name in the template>=<pattern>', e.g. -f \"HE=*_HE.ome.tiff\". It must"
+    " match one file in each sample directory. By default, the filename in the template is used.",
+    type=click.STRING,
+    callback=arg_split_patterns,
+    multiple=True,
+)
+@output_dir_current_
+@click.option(
+    "-t",
+    "--template",
+    help="Path to the project with the settings to use.",
+    type=click.Path(exists=True, resolve_path=True, file_okay=False),
+    required=True,
+)
+@click.argument("samples", nargs=-1, required=True, type=click.Path(exists=True, resolve_path=True, file_okay=False))
+@elastix.command("from-template", help_group="Project")
+def from_template_cmd(
+    samples: ty.Sequence[str],
+    template: str,
+    output_dir: str,
+    patterns: dict[str, str],
+    pixel_sizes: dict[str, float],
+    overwrite: bool,
+) -> None:
+    """Create one project per SAMPLES directory, with the settings and paths of another project.
+
+    Masks, crops, manual alignments, landmarks and attached files of the template are left out, as they fit only its own
+    images. Register the new projects with 'i2reg elastix register'.
+    """
+    from_template_runner(samples, template, output_dir, patterns, overwrite, pixel_sizes)
+
+
+def from_template_runner(
+    samples: ty.Sequence[str],
+    template: str,
+    output_dir: str,
+    patterns: dict[str, str] | None = None,
+    overwrite: bool = False,
+    pixel_sizes: dict[str, float] | None = None,
+) -> None:
+    """Create one project per sample directory from a template project."""
+    from image2image_reg.workflows.elastix import ElastixReg
+    from image2image_reg.workflows.template import create_from_template
+
+    print_parameters(
+        Parameter("Samples", "SAMPLES", samples),
+        Parameter("Template", "-t/--template", template),
+        Parameter("Output directory", "-o/--output_dir", output_dir),
+        Parameter("Filename patterns", "-f/--file", patterns),
+        Parameter("Pixel sizes", "-s/--pixel_size", pixel_sizes),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
+    )
+    names = [Path(sample).name for sample in samples]
+    if duplicated := sorted({name for name in names if names.count(name) > 1}):
+        raise click.ClickException(
+            f"Projects are named after the sample directories, but several are named {duplicated}."
+        )
+    loaded = ElastixReg.from_path(template, on_error="ignore", quick=True)
+    failed = False
+    for sample in samples:
+        try:
+            obj = create_from_template(
+                loaded, sample, output_dir, patterns, overwrite=overwrite, pixel_sizes=pixel_sizes
+            )
+            logger.success(f"Created '{obj.project_dir}'.")
+        except Exception as exc:  # noqa: BLE001 - create every other project
+            logger.error(f"Could not create a project for '{sample}': {exc}")
+            failed = True
+    if failed:
+        return exit_with_error()
+    return None
 
 
 @project_path_single_
@@ -234,14 +363,15 @@ def about_runner(project_dir: str, valis: bool = False) -> None:
 @project_path_multi_
 @elastix.command("validate", help_group="Project", aliases=["check"])
 def validate_cmd(project_dir: ty.Sequence[str]) -> None:
-    """Validate project configuration."""
+    """Validate project configuration. Exits with an error if any project is invalid."""
     validate_runner(project_dir)
 
 
 def validate_runner(paths: ty.Sequence[str], valis: bool = False) -> None:
-    """Add images to the project."""
-    for project_dir in paths:
-        _load_project(project_dir, valis).validate()
+    """Validate projects and exit with an error if any of them is invalid."""
+    invalid = [path for path in paths if not _load_project(path, valis).validate(require_paths=not valis)[0]]
+    if invalid:
+        exit_with_error()
 
 
 @overwrite_
@@ -253,7 +383,7 @@ def validate_runner(paths: ty.Sequence[str], valis: bool = False) -> None:
     type=click.UNPROCESSED,
     show_default=True,
     multiple=True,
-    callback=cli_parse_paths_sort,
+    callback=cli_parse_paths_in_order,
 )
 @preprocessing_
 @click.option(
@@ -274,8 +404,9 @@ def validate_runner(paths: ty.Sequence[str], valis: bool = False) -> None:
     show_default=True,
     multiple=True,
     required=False,
-    callback=cli_parse_paths_sort,
+    callback=cli_parse_paths_in_order,
 )
+@add_pixel_size_
 @image_
 @modality_multi_
 @project_path_single_
@@ -288,10 +419,13 @@ def add_modality_cmd(
     mask_bbox: tuple[int, int, int, int] | None,
     preprocessing: ty.Sequence[str],
     affine: ty.Sequence[str] | None,
+    pixel_size: ty.Sequence[float],
     overwrite: bool = False,
 ) -> None:
-    """Add image(s) to project."""
-    add_modality_runner(project_dir, name, image, mask, mask_bbox, preprocessing, affine, overwrite)
+    """Add image(s) to project. The first name belongs to the first image, and so on."""
+    add_modality_runner(
+        project_dir, name, image, mask, mask_bbox, preprocessing, affine, overwrite, pixel_sizes=pixel_size
+    )
 
 
 def add_modality_runner(
@@ -306,6 +440,7 @@ def add_modality_runner(
     methods: ty.Sequence[str] | None = None,
     valis: bool = False,
     reference: bool = False,
+    pixel_sizes: ty.Sequence[float] | None = None,
 ) -> None:
     """Add images to the project."""
 
@@ -346,6 +481,7 @@ def add_modality_runner(
     masks = normalize_repeatable(masks, len(paths), "mask")
     affines = normalize_repeatable(affines, len(paths), "affine", repeat_single=True)
     methods = normalize_repeatable(methods, len(paths), "method", repeat_single=True)
+    pixel_sizes = normalize_repeatable(pixel_sizes, len(paths), "pixel size", repeat_single=True)
 
     if mask_bbox and any(mask is not None for mask in masks):
         raise ValueError("Mask bounding box cannot be specified if mask is provided.")
@@ -359,12 +495,13 @@ def add_modality_runner(
         Parameter("Pre-processing", "-P/--preprocessing", preprocessings),
         *([Parameter("Method", "-M/--method", methods)] if valis else []),
         Parameter("Affine", "-A/--affine", affines),
+        Parameter("Pixel size", "-s/--pixel_size", pixel_sizes),
         Parameter("Overwrite", "-O/--overwrite", overwrite),
     )
     obj = _load_project(project_dir, valis)
     obj.set_logger()
-    for name, path, mask, preprocessing, affine, method in zip(
-        names, paths, masks, preprocessings, affines, methods, strict=False
+    for name, path, mask, preprocessing, affine, method, pixel_size in zip(
+        names, paths, masks, preprocessings, affines, methods, pixel_sizes, strict=True
     ):
         pre = get_preprocessing(preprocessing, affine, method=method if valis else None)
         obj.auto_add_modality(
@@ -376,6 +513,7 @@ def add_modality_runner(
             overwrite=overwrite,
             # pass the resolved method (e.g. "auto" -> "MaxIntensityProjection") so it's not overwritten
             method=pre.method if pre is not None else None,
+            pixel_size=pixel_size,
         )
         if reference and hasattr(obj, "set_reference"):
             obj.set_reference(path=path)
@@ -767,6 +905,151 @@ def quality_runner(
     return None
 
 
+@click.option(
+    "-o",
+    "--output",
+    help="Path of the HTML page. A CSV file with the same name is written next to it. Both are replaced.",
+    type=click.Path(dir_okay=False, resolve_path=True),
+    default="registration-quality.html",
+    show_default=True,
+)
+@project_path_multi_
+@elastix.command("report", help_group="Execute")
+def report_cmd(project_dir: ty.Sequence[str], output: str) -> None:
+    """Write one page with the quality and overlays of the registrations of all projects, worst first."""
+    report_runner(project_dir, output)
+
+
+def report_runner(paths: ty.Sequence[str], output: PathLike) -> None:
+    """Write the quality of the registrations of the projects to an HTML page and a CSV file."""
+    from image2image_reg.workflows.report import write_quality_report
+
+    print_parameters(
+        Parameter("Project directory", "-p/--project_dir", paths),
+        Parameter("Output", "-o/--output", output),
+    )
+    output = Path(output)
+    if output.suffix.lower() not in (".html", ".htm"):
+        raise click.ClickException(f"The output must be an HTML file, not '{output.name}'.")
+    rows = write_quality_report(paths, output)
+    for row in rows:
+        path = f"{row['source']} to {row['target']}" if row["source"] else ""
+        log = logger.info if row["status"] == "pass" else logger.warning
+        log(" ".join(filter(None, [f"{row['project'].stem}:", path, row["status"], "; ".join(row["reasons"])])))
+    logger.success(f"Saved the report to '{output}'.")
+    if any(row["status"] == "error" for row in rows):
+        return exit_with_error()
+    return None
+
+
+@overwrite_
+@click.option(
+    "--write/--no_write",
+    help="Export the registered images as OME-TIFF, on the grid of the reference.",
+    is_flag=True,
+    default=True,
+    show_default=True,
+)
+@click.option(
+    "-R",
+    "--registration",
+    help="Registration steps, in the order they are run, e.g. '-R rigid -R affine -R nl' to end with a non-linear one.",
+    type=click.Choice(AVAILABLE_REGISTRATIONS, case_sensitive=False),
+    default=("rigid", "affine"),
+    show_default=True,
+    multiple=True,
+)
+@click.option("-n", "--name", help="Name of the project. By default, the name of the reference.", type=click.STRING)
+@output_dir_current_
+@click.option(
+    "-r",
+    "--reference",
+    help="Image that the others are registered to.",
+    type=click.Path(exists=True, resolve_path=True),
+    required=True,
+)
+@click.argument("moving", nargs=-1, required=True, type=click.Path(exists=True, resolve_path=True))
+@elastix.command("quick", help_group="Execute")
+def quick_cmd(
+    moving: ty.Sequence[str],
+    reference: str,
+    output_dir: str,
+    name: str | None,
+    registration: ty.Sequence[str],
+    write: bool,
+    overwrite: bool,
+) -> None:
+    """Register MOVING images to a reference in one step.
+
+    Creates a project, pre-processes RGB images on a light background as brightfield and others as fluorescence,
+    registers each image to the reference, exports it and writes a quality report to the project. The project can be
+    changed and registered again with the other commands.
+    """
+    quick_runner(moving, reference, output_dir, name, registration, write, overwrite)
+
+
+def quick_runner(
+    moving: ty.Sequence[str],
+    reference: str,
+    output_dir: str,
+    name: str | None = None,
+    registration: ty.Sequence[str] = ("rigid", "affine"),
+    write_images: bool = True,
+    overwrite: bool = False,
+) -> None:
+    """Create a project that registers images to a reference, run it and report its quality."""
+    from image2image_reg.workflows.elastix import ElastixReg
+
+    def _get_name(path: PathLike) -> str:
+        return Path(path).stem.removesuffix(".ome")
+
+    print_parameters(
+        Parameter("Moving images", "MOVING", moving),
+        Parameter("Reference", "-r/--reference", reference),
+        Parameter("Output directory", "-o/--output_dir", output_dir),
+        Parameter("Name", "-n/--name", name),
+        Parameter("Registration", "-R/--registration", registration),
+        Parameter("Write images", "--write/--no_write", write_images),
+        Parameter("Overwrite", "-O/--overwrite", overwrite),
+    )
+    paths = [reference, *moving]
+    names = [_get_name(path) for path in paths]
+    if len(set(names)) != len(names):
+        raise click.ClickException(f"Images are named after their files, which must have different names: {names}.")
+
+    # with the extension, as anything after a dot in the name would be replaced by it
+    project_name = f"{ElastixReg.format_project_name(name or names[0])}{ElastixReg.EXTENSION}"
+    # saved once it is complete, so that a mistake in the inputs leaves no project behind
+    obj = ElastixReg(name=project_name, output_dir=output_dir, init=False)
+    if (obj.project_dir / obj.CONFIG_NAME).exists() and not overwrite:
+        raise click.ClickException(f"Project '{obj.project_dir}' already exists. Use --overwrite to replace it.")
+    try:
+        for image_name, path in zip(names, paths, strict=True):
+            kind = "light" if has_light_background(path) else "dark"
+            logger.info(f"Pre-processing '{image_name}' as an image with a {kind} background.")
+            obj.auto_add_modality(image_name, path, preprocessing=get_preprocessing(kind))
+        for image_name in names[1:]:
+            obj.add_registration_path(image_name, names[0], list(registration))
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    (obj.project_dir / obj.REGISTERED_CONFIG_NAME).unlink(missing_ok=True)
+    obj.save()
+
+    project_dir = str(obj.project_dir)
+    try:
+        register_runner(
+            [project_dir],
+            write_images=write_images,
+            write_not_registered=False,
+            as_uint8=None,
+            zoom=True,
+            overwrite=True,
+        )
+    finally:
+        # also shows which images could not be registered
+        report_runner([project_dir], obj.project_dir / "registration-quality.html")
+
+
 @overwrite_
 @viewer_
 @parallel_mode_
@@ -797,6 +1080,14 @@ def quality_runner(
     " sampler and number of iterations are then set from the image size and pixel size. Off by default.",
     type=click.FloatRange(min=0, min_open=True),
     default=None,
+    show_default=True,
+)
+@click.option(
+    "--retry/--no_retry",
+    help="Register again with --auto_initialize and --auto_mask when elastix fails or the quality check finds the"
+    " images misaligned, and keep the better result. Not used for images with a manual alignment or landmarks.",
+    is_flag=True,
+    default=True,
     show_default=True,
 )
 @click.option(
@@ -888,8 +1179,12 @@ def register_cmd(
     parallel_mode: str,
     viewer: bool,
     overwrite: bool,
+    retry: bool,
 ) -> None:
-    """Register images."""
+    """Register images.
+
+    Paths that were registered before are kept, unless their transforms or images changed since or --overwrite is set.
+    """
     register_runner(
         project_dir,
         histogram_match=histogram_match,
@@ -918,6 +1213,7 @@ def register_cmd(
         parallel_mode=parallel_mode,
         viewer=viewer,
         overwrite=overwrite,
+        retry=retry,
     )
 
 
@@ -949,6 +1245,7 @@ def register_runner(
     linear_pixel_size: float | None = None,
     nonlinear_pixel_size: float | None = None,
     registration_pixel_size: float | None = None,
+    retry: bool = True,
 ) -> None:
     """Register images."""
     print_parameters(
@@ -959,6 +1256,7 @@ def register_runner(
         Parameter("Initialize with mask", "--initialize_with_mask/--no_initialize_with_mask", initialize_with_mask),
         Parameter("Automatic start", "--auto_initialize/--no_auto_initialize", auto_initialize),
         Parameter("Automatic tissue mask", "--auto_mask/--no_auto_mask", auto_mask),
+        Parameter("Retry failed registrations", "--retry/--no_retry", retry),
         Parameter("Linear pixel size", "--linear_pixel_size", linear_pixel_size),
         Parameter("Non-linear pixel size", "--nonlinear_pixel_size", nonlinear_pixel_size),
         Parameter("Zoomed preview", "--zoom/--no_zoom", zoom),
@@ -1007,6 +1305,7 @@ def register_runner(
         clip=clip,
         viewer=viewer,
         overwrite=overwrite,
+        retry=retry,
     )
     with MeasureTimer() as timer:
         failed = run_per_project(worker, paths, n_parallel, parallel_mode, "register")
@@ -1043,12 +1342,16 @@ def _register(
     linear_pixel_size: float | None = None,
     nonlinear_pixel_size: float | None = None,
     registration_pixel_size: float | None = None,
+    retry: bool = True,
 ) -> PathLike:
     from image2image_reg.workflows.elastix import ElastixReg
 
     obj = ElastixReg.from_path(path)
     obj.set_logger()
     obj.register(
+        n_parallel=n_parallel,
+        overwrite=overwrite,
+        retry=retry,
         histogram_match=histogram_match,
         max_registration_pixels=max_registration_pixels,
         registration_pixel_size=registration_pixel_size,
@@ -1483,7 +1786,7 @@ def transform_runner(
         Parameter("Suffix", "-S/--suffix", suffix),
     )
 
-    transform_elastix(
+    written = transform_elastix(
         files,
         transform_file,
         output_dir,
@@ -1493,6 +1796,9 @@ def transform_runner(
         inverse=inverse,
         suffix=suffix,
     )
+    if len(written) < len(files):
+        logger.error(f"Could not transform {len(files) - len(written)} of {len(files)} files.")
+        exit_with_error()
 
 
 @click.option(

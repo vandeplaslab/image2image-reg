@@ -7,7 +7,7 @@ from functools import partial
 from pathlib import Path
 
 import click
-from koyo.click import cli_parse_paths_sort, cli_parse_paths_sort_auto_glob, warning_msg
+from koyo.click import cli_parse_paths_sort, cli_parse_paths_sort_auto_glob, parse_paths, warning_msg
 from koyo.system import is_installed
 from koyo.timer import MeasureTimer
 from koyo.typing import PathLike
@@ -20,6 +20,16 @@ if ty.TYPE_CHECKING:
 
 
 has_i2i = is_installed("image2image")
+
+
+# noinspection PyUnusedLocal
+def cli_parse_paths_in_order(ctx: click.Context, param: click.Parameter, value: ty.Sequence[str]) -> list[str]:
+    """Expand glob patterns, keeping the paths in the order they were given; matches of one pattern are sorted.
+
+    Used by the options that are paired with another option by position, e.g. `--image` and `--name`.
+    """
+    return [path for item in value for path in parse_paths([item], sort=True)]
+
 
 # declare common options
 ALLOW_EXTRA_ARGS = {"help_option_names": ["-h", "--help"], "ignore_unknown_options": True, "allow_extra_args": True}
@@ -219,7 +229,7 @@ image_ = click.option(
     show_default=True,
     multiple=True,
     required=True,
-    callback=cli_parse_paths_sort,
+    callback=cli_parse_paths_in_order,
 )
 files_ = click.option(
     "-f",
@@ -251,6 +261,16 @@ pixel_size_opt_ = click.option(
     required=False,
     default=None,
 )
+add_pixel_size_ = click.option(
+    "-s",
+    "--pixel_size",
+    help="Pixel size in micrometers, used instead of the one stored in the image. Give one for all images or one per"
+    " image.",
+    type=click.FloatRange(min=0, min_open=True),
+    show_default=True,
+    multiple=True,
+    required=False,
+)
 attach_to_ = click.option(
     "-a",
     "--attach_to",
@@ -268,7 +288,7 @@ attach_image_ = click.option(
     show_default=True,
     multiple=True,
     required=True,
-    callback=cli_parse_paths_sort,
+    callback=cli_parse_paths_in_order,
 )
 _attach_file = partial(
     click.option,
@@ -354,6 +374,20 @@ def arg_split_bbox(ctx, param, value):
     if len(args) != 4:
         raise click.BadParameter("Bounding box must have 4 values", ctx=ctx, param=param)
     return args
+
+
+def has_light_background(path: PathLike) -> bool:
+    """Return whether an image is an RGB image with a light background, such as a brightfield slide."""
+    import numpy as np
+    from image2image_io.readers import get_simple_reader
+
+    reader = get_simple_reader(path)
+    if not reader.is_rgb:
+        return False
+    pixels = np.asarray(reader.pyramid[-1])
+    limit = np.iinfo(pixels.dtype).max if np.issubdtype(pixels.dtype, np.integer) else pixels.max()
+    # most of a slide is background, or tissue that is nearly as light
+    return bool(np.median(pixels) > limit / 2)
 
 
 def get_preprocessing(

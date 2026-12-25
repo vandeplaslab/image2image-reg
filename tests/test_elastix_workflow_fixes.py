@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -122,6 +123,35 @@ def test_write_passes_fmt_to_attachment_images(tmp_path, images):
             write_merged=False,
         )
     assert export.call_args.kwargs["fmt"] == "ome-tiff-by-plane"
+
+
+def test_outdated_caches_are_rebuilt_before_registering_again(tmp_path, images):
+    """An outdated cache is only kept while a registration depends on it."""
+    obj = _make_project(tmp_path, images)
+    obj.add_registration_path("a", "b", "rigid")
+    obj.modalities["b"].preprocessing = Preprocessing.basic(downsample=2, rotate_counter_clockwise=90)
+    obj.preprocess(max_registration_pixels=None)
+    (source,) = obj.cache_dir.glob("b_*_source.json")
+    (initial,) = obj.cache_dir.glob("b_*_initial.json")
+    current = source.read_text(), initial.read_text()
+
+    def _make_outdated() -> None:
+        source.write_text(json.dumps({"file": images[1].name, "pixel_size": obj.modalities["b"].pixel_size}))
+        initial.write_text(initial.read_text().replace("AffineTransform", "Outdated").replace("Euler", "Outdated"))
+
+    _make_outdated()
+    outdated = initial.read_text()
+    assert outdated != current[1]
+    obj.registration_nodes[0]["registered"] = True
+    obj.preprocess(max_registration_pixels=None)
+    assert initial.read_text() == outdated
+
+    def _coregister(*args, **kwargs):
+        raise RuntimeError("stop before elastix")
+
+    with patch.object(obj, "_coregister_images", _coregister), pytest.raises(RuntimeError, match="stop before"):
+        obj.register(overwrite=True, preprocess_first=False, max_registration_pixels=None, retry=False)
+    assert (source.read_text(), initial.read_text()) == current
 
 
 def test_register_without_registration_paths_raises(tmp_path, images):

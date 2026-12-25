@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import SimpleITK as sitk
+import tifffile
 
 from image2image_reg.elastix.convert import convert_to_itk
 from image2image_reg.elastix.registration import Registration
@@ -163,14 +164,18 @@ def test_appended_registrations_compose_in_path_order(rigid_affine_maps) -> None
 def test_workflow_registration_matches_reload_and_export(tmp_path: Path) -> None:
     """In-session, reloaded and exported transforms of a multi-map registration must be identical."""
     from image2image_reg.models import Preprocessing
-    from image2image_reg.utils._test import get_test_file
     from image2image_reg.workflows import ElastixReg
 
+    # the images overlap at the start, otherwise elastix can fail as its random samples are all outside of the image
+    for name, image in zip(("b", "a"), _synthetic_pair(), strict=True):
+        array = sitk.GetArrayFromImage(image)
+        tifffile.imwrite(tmp_path / f"{name}.tiff", (255 * array / array.max()).astype(np.uint8))
+
     obj = ElastixReg(name="test", output_dir=tmp_path, cache=True)
-    obj.add_modality("a", get_test_file("ellipse_moving.tiff"), preprocessing=Preprocessing.basic())
-    obj.add_modality("b", get_test_file("ellipse_target.tiff"), preprocessing=Preprocessing.basic())
+    obj.add_modality("a", tmp_path / "a.tiff", preprocessing=Preprocessing.basic())
+    obj.add_modality("b", tmp_path / "b.tiff", preprocessing=Preprocessing.basic())
     obj.add_registration_path("a", "b", transform=["rigid", "affine"])
-    obj.register()
+    obj.register(retry=False)
 
     registration = obj.registration_nodes[0]["transforms"]["registration"]
     assert registration.transform_sequence_index == [0, 0]

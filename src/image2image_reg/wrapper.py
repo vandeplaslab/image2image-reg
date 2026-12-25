@@ -17,7 +17,7 @@ from koyo.typing import PathLike
 from loguru import logger
 
 from image2image_reg._typing import OnError
-from image2image_reg.constants import BACKGROUND_SUBTRACT_VERSION, DEFAULT_MAX_REGISTRATION_PIXELS
+from image2image_reg.constants import BACKGROUND_SUBTRACT_VERSION, DEFAULT_MAX_REGISTRATION_PIXELS, DOWNSAMPLE_VERSION
 from image2image_reg.models import BoundingBox, Modality, Polygon, Preprocessing
 from image2image_reg.preprocessing.convert import sitk_image_to_itk_image
 
@@ -372,10 +372,39 @@ class ImageWrapper:
             filename = f"{modality.name}-{extra}_hash={preprocessing_hash}.tiff"
         return cache_dir / filename
 
-    def check_cache(self, cache_dir: PathLike, use_cache: bool = True, extra: str | None = None) -> bool:
-        """Check the image cache."""
+    def check_cache(
+        self, cache_dir: PathLike, use_cache: bool = True, extra: str | None = None, keep_outdated: bool = True
+    ) -> bool:
+        """Check the image cache.
+
+        `keep_outdated` accepts an earlier cache of a downsampled image that was also flipped, rotated, moved or
+        cropped. Existing registrations end in its frame, but it does not match its own transforms exactly.
+        """
         filename = self.get_cache_path(self.modality, cache_dir, extra=extra, preprocessing=self.preprocessing)
-        return bool(use_cache and filename.exists())
+        if not use_cache or not filename.exists():
+            return False
+        # the file name only depends on the pre-processing; caches made before this file was added are kept
+        source = filename_with_suffix(filename, "source", ".json")
+        cached = read_json_data(source) if source.exists() else {}
+        expected = self._cache_source()
+        if any(cached.get(key, value) != value for key, value in expected.items() if key != "downsample_version"):
+            return False
+        if cached.get("downsample_version") == expected.get("downsample_version"):
+            return True
+        # earlier caches lost the offset of a downsampled image; without initial transforms no frame depends on them
+        return keep_outdated and read_json_data(filename_with_suffix(filename, "initial", ".json")) is not None
+
+    def _cache_source(self) -> dict[str, ty.Any]:
+        """Return the image file and pixel size a cached image is made from, and how it was downsampled."""
+        path = self.modality.path
+        source: dict[str, ty.Any] = {
+            "file": Path(path).name if isinstance(path, (str, Path)) else None,
+            "pixel_size": self.modality.pixel_size,
+        }
+        preprocessing = self.preprocessing or self.modality.preprocessing
+        if preprocessing and preprocessing.downsample > 1:
+            source["downsample_version"] = DOWNSAMPLE_VERSION
+        return source
 
     def save_cache(self, cache_dir: PathLike, use_cache: bool = True, extra: str | None = None) -> None:
         """Save the image to the cache."""
@@ -408,6 +437,7 @@ class ImageWrapper:
                 filename_with_suffix(filename, "registration_pixel_cap", ".json"),
                 {"factor": self.registration_pixel_cap_factor},
             )
+            write_json_data(filename_with_suffix(filename, "source", ".json"), self._cache_source())
             # TIFF stores the spacing as a rational number, which changes it slightly (e.g. 1.0 -> 1.000000015)
             write_json_data(filename_with_suffix(filename, "spacing", ".json"), list(self.image.GetSpacing()))
             # write mask
@@ -500,6 +530,7 @@ class ImageWrapper:
         registration_pixel_size
             Target pixel size of the registration image, picked from the image pyramid. None means native resolution.
         """
+        from image2image_reg.elastix.transform_utils import ImageGrid
         from image2image_reg.utils.preprocessing import convert_and_cast, preprocess, preprocess_dask_array
 
         preprocessing = self.preprocessing or self.modality.preprocessing
@@ -508,6 +539,10 @@ class ImageWrapper:
         # retrieve the best registration image before materializing the array
         image, pixel_size = self._get_capped_image(max_registration_pixels, registration_pixel_size)
         channel_names = self.reader.channel_names
+        full_grid = None
+        if self.registration_pixel_cap_factor != 1.0:
+            height, width = _spatial_shape(self.reader.pyramid[0], self.reader)
+            full_grid = ImageGrid((width, height), pixel_size / self.registration_pixel_cap_factor)
 
         # pre-process image
         with MeasureTimer() as timer:
@@ -538,6 +573,7 @@ class ImageWrapper:
                     self.reader.is_rgb,
                     self.initial_transforms,
                     transform_mask=transform_mask,
+                    full_grid=full_grid,
                 )
             else:
                 self.image, mask, self.original_size_transform = image, mask, None

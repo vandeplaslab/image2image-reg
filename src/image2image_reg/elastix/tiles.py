@@ -14,6 +14,53 @@ if ty.TYPE_CHECKING:
 
 # source pixels added around a B-spline crop; its pre-filter decays by ~0.27 per pixel, so this is exact to ~1e-9
 _BSPLINE_HALO = 16
+# output pixels between the nodes at which a non-linear transform is evaluated, coarsest first, see `_coarse_warp`
+_WARP_STEPS = (8, 4)
+# largest error, in source pixels, of a warp interpolated from every second node; from all nodes it is ~4x smaller
+_WARP_TOLERANCE = 0.04
+# a region without an accurate warp is halved down to this many pixels, so that only the parts that need it are exact
+_WARP_MIN_SIZE = 256
+
+
+def _coarse_warp(
+    transform: sitk.Transform,
+    origin: tuple[float, float],
+    spacing: tuple[float, float],
+    region: tuple[int, int, int, int],
+    source_spacing: tuple[float, float],
+) -> tuple[sitk.Transform, np.ndarray] | None:
+    """Return a fast approximation of a non-linear transform within a region, and the positions its nodes map to.
+
+    The transform is evaluated on a grid of nodes and interpolated linearly in between, instead of evaluating it for
+    every pixel. The nodes are shared by neighbouring regions, so there are no seams. The error is measured halfway
+    between every second node; a finer grid is used when it is too large, and None is returned when none is accurate
+    enough, e.g. where the grid of a B-spline ends and its displacement jumps to zero.
+    """
+    y, x, height, width = region
+    for step in _WARP_STEPS:
+        cell = 2 * step
+        if min(height, width) < 2 * cell:
+            continue
+        # the region starts in the second cell and ends before the last one, so that it is within the nodes
+        first = [(start // cell - 1) * cell for start in (x, y)]
+        n_cells = [(start + size - 1 - low) // cell + 2 for start, size, low in zip((x, y), (width, height), first)]
+        node_origin = [o + low * s for o, low, s in zip(origin, first, spacing)]
+        node_spacing = [step * s for s in spacing]
+        field = sitk.TransformToDisplacementField(
+            transform, sitk.sitkVectorFloat64, [2 * n + 1 for n in n_cells], node_origin, node_spacing
+        )
+        nodes = sitk.GetArrayFromImage(field)
+        inside = nodes[2:-2, 2:-2]
+        expected = inside.copy()
+        expected[::2, 1::2] = (expected[::2, :-2:2] + expected[::2, 2::2]) / 2
+        expected[1::2] = (expected[:-2:2] + expected[2::2]) / 2
+        # not accurate enough, or not finite
+        if not np.abs((expected - inside) / source_spacing).max() <= _WARP_TOLERANCE:
+            continue
+        nodes[..., 0] += node_origin[0] + np.arange(nodes.shape[1]) * node_spacing[0]
+        nodes[..., 1] += node_origin[1] + np.arange(nodes.shape[0])[:, None] * node_spacing[1]
+        return sitk.DisplacementFieldTransform(field), inside
+    return None
 
 
 def resample_region(
@@ -34,6 +81,8 @@ def resample_region(
     ``region`` is (y, x, height, width); ``origin`` and ``spacing`` use XY order.
     Source crops include the interpolation halo. Nonlinear bounds use all
     output sample positions, rather than corners, to preserve curved interiors.
+    A nonlinear transform is interpolated from a grid of nodes where that is
+    accurate to about 0.01 source pixels, see ``_coarse_warp``.
     B-spline interpolation pre-filters the whole crop, so it gets a wider halo
     to match resampling the full image (the filter decays well within it).
     ``rgb`` resamples every sample of an interleaved RGB reader at once and
@@ -48,7 +97,36 @@ def resample_region(
     dtype = np.dtype(reader.dtype)
     block_shape = (height, width, reader.get_channel(0, split_rgb=False).shape[-1]) if rgb else (height, width)
     output_origin = (origin[0] + x * spacing[0], origin[1] + y * spacing[1])
-    if transform.IsLinear():
+    warp = None if transform.IsLinear() else _coarse_warp(transform, origin, spacing, region, source_spacing)
+
+    def _resample_halves() -> np.ndarray:
+        """Resample the two halves of the region on their own, starting from the exact transform."""
+        result = np.empty(block_shape, dtype=dtype)
+        if height >= width:
+            split = height // 2
+            regions = [(y, x, split, width), (y + split, x, height - split, width)]
+        else:
+            split = width // 2
+            regions = [(y, x, height, split), (y, x + split, height, width - split)]
+        for part_y, part_x, part_h, part_w in regions:
+            result[part_y - y : part_y - y + part_h, part_x - x : part_x - x + part_w] = resample_region(
+                reader,
+                transform,
+                channel,
+                origin=origin,
+                spacing=spacing,
+                region=(part_y, part_x, part_h, part_w),
+                max_source_bytes=max_source_bytes,
+                source_spacing=source_spacing,
+                interpolator=interpolator,
+                rgb=rgb,
+            )
+        return result
+
+    region_transform = transform
+    if warp is not None:
+        region_transform, coords = warp
+    elif transform.IsLinear():
         coords = np.asarray(
             [
                 transform.TransformPoint((output_origin[0] + i * spacing[0], output_origin[1] + j * spacing[1]))
@@ -56,6 +134,8 @@ def resample_region(
                 for i in (0, width - 1)
             ]
         ).reshape(2, 2, 2)
+    elif max(height, width) > _WARP_MIN_SIZE:
+        return _resample_halves()
     else:
         field = sitk.TransformToDisplacementField(
             transform,
@@ -68,7 +148,7 @@ def resample_region(
         del field
         coords[..., 0] += output_origin[0] + np.arange(width) * spacing[0]
         coords[..., 1] += output_origin[1] + np.arange(height)[:, None] * spacing[1]
-    coords /= source_spacing
+    coords = coords / source_spacing
     if not np.all(np.isfinite(coords)):
         message = "Transformation produced non-finite source coordinates."
         raise ValueError(message)
@@ -86,28 +166,7 @@ def resample_region(
         if height == width == 1:
             message = "Source interpolation footprint exceeds the memory limit."
             raise MemoryError(message)
-        result = np.empty(block_shape, dtype=dtype)
-        if height >= width:
-            split = height // 2
-            regions = [(y, x, split, width), (y + split, x, height - split, width)]
-        else:
-            split = width // 2
-            regions = [(y, x, height, split), (y, x + split, height, width - split)]
-        del coords
-        for part_y, part_x, part_h, part_w in regions:
-            result[part_y - y : part_y - y + part_h, part_x - x : part_x - x + part_w] = resample_region(
-                reader,
-                transform,
-                channel,
-                origin=origin,
-                spacing=spacing,
-                region=(part_y, part_x, part_h, part_w),
-                max_source_bytes=max_source_bytes,
-                source_spacing=source_spacing,
-                interpolator=interpolator,
-                rgb=rgb,
-            )
-        return result
+        return _resample_halves()
     if rgb:
         pixels = reader.get_channel(0, split_rgb=False)[top:bottom, left:right]
     elif channel >= 3 and reader.is_rgb:
@@ -122,7 +181,7 @@ def resample_region(
     resampled = sitk.Resample(
         image,
         [width, height],
-        transform,
+        region_transform,
         interpolator,
         output_origin,
         spacing,
@@ -139,7 +198,8 @@ class TransformedImageArray:
     Slicing returns (Y, X) or (Y, X, 3) numpy blocks and reads only the source region the block maps onto, so the
     image is never materialized as a whole plane. The layout follows `OmeTiffTileWriter`: (C, Y, X) for multichannel
     images, indexed `array[c, y0:y1, x0:x1]`, and (Y, X, 3) for RGB images, indexed `array[y0:y1, x0:x1]`. The values
-    match resampling the full image with the sequence's resampler (and are the source pixels when there is none).
+    match resampling the full image with the sequence's resampler (and are the source pixels when there is none), up to
+    the accuracy of non-linear transforms, see `resample_region`.
 
     Parameters
     ----------
