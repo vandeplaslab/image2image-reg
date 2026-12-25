@@ -10,6 +10,7 @@ Depended on by: image2image (imported, undeclared: image2image-io, ionglow)
 - `workflows/elastix.ElastixReg`, `workflows/valis.ValisReg` (base `workflows/_base.Workflow`)
 - Valis is backed by the `image2image-valis` package (`valis` extra): `ValisReg` raises and the valis CLI commands are
   hidden when it is not installed; `valis/utilities.py` maps the image2image-reg options onto its `Settings`
+- `workflows/serial` - headless registration of serial sections to a reference (`register_serial_sections`)
 - `models/` — `Modality`, `Preprocessing`, `Export`, `BoundingBox` / `Polygon`
 - `elastix/registration.Registration` — parameter-model enum; `elastix/transform_sequence` (`Transform`, `TransformSequence`)
 - `preprocessing/` — `Preprocessor` steps and `workflow.Workflow`
